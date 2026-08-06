@@ -51,7 +51,6 @@ For the multi-tenant **server** deployment (Traefik + Authentik forward-auth RBA
 ## Docs
 
 - [`PLAN.md`](PLAN.md) — design & build plan (domain model, flows, milestones)
-- [`research/`](research/) — deep-dive notes: snapshots, noVNC, guest I/O, network monitor, web-IDE/AI/MCP
 - [`docs/diagrams/`](docs/diagrams/) — architecture diagrams (three audience altitudes) + generators
 - **KB context** (why / funding / infra-source / people): Outline card `b212f7a8-217c-4b82-aeba-ef9aa19c0b85`
 
