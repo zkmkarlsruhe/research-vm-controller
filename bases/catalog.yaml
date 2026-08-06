@@ -1,0 +1,236 @@
+# FLEET REBAKE 2026-07-31: all agent-capable goldens below were rebaked to guest-agent 0.6.2
+# (reader/worker self-wedge split + request-id dedup + killable tools + gateway-derived outbound
+# poll rung). Rebaked + verified: win7-fresh, win10, win11, win81, win2000, win98, osx-tiger,
+# macos-10.6-snowleopard, winxp-fresh. The outbound poll rung is ARMED on all but win98 (poll
+# deferred) but is INERT until the host sets poll_rung_fallback_enable (default off). Pre-rebake
+# goldens are kept as bases/<id>-golden.qcow2.bak-prerebake-20260731-*. NOT rebaked: mac9 (poll
+# rung needs a raw-socket rewrite). winxp-fresh rebaked ad-hoc (overlay build committed 2026-07-31
+# ~23:30 after the first orchestration run was orphaned mid-build; agent verified on vioser primary
+# lane, --poll armed). Per-base prose below may
+# still cite the pre-rebake BUILD version; the transport flags (agent_channel/virtio_serial) are
+# unchanged and remain correct.
+bases:
+- id: win7
+  name: Windows 7 SP1 Base
+  path: win7-fresh-golden.qcow2
+  os: windows-7
+  agent: true
+  hw:
+    disk_bus: ide
+    nic_model: rtl8139
+    video: qxl
+    memory_mb: 4096
+    vcpus: 2
+    clock: localtime
+    hyperv: true
+    vgamem_mb: 64
+    agent_channel: true
+    virtio_serial: true
+    memballoon: none
+  notes: 'golden (fresh, conservation-grade): Win7 SP1 Pro x86 VL, fully-unattended Audit-Mode install, PASSWORDLESS built-in Administrator + autologon, NO named user/profile; QXL + VirtioSerial drivers, 1280x1024; agentbox dual-transport in HKLM Run; rtl8139+ide; clean temp/recycle.'
+- id: winxp-fresh
+  name: Windows XP SP4 Base
+  path: winxp-fresh-golden.qcow2
+  os: windows-xp
+  agent: true
+  hw:
+    disk_bus: ide
+    nic_model: rtl8139
+    video: qxl
+    memory_mb: 2048
+    vcpus: 2
+    clock: localtime
+    hyperv: true
+    vgamem_mb: 64
+    agent_channel: true
+    virtio_serial: true
+    memballoon: none
+  notes: 'golden: WinXP Pro SP4-rollup (en, VLK), fresh from-ISO unattended install. CONSERVATION BASE: single passwordless Administrator with autologon (AutoAdminLogon=1, DefaultUserName=Administrator, DefaultDomainName=RVMCXP, empty DefaultPassword, no AutoLogonCount); extra unattended user account removed. QXL GPU driver INSTALLED + 800x600, vioser driver INSTALLED. AGENT: guest-agent 0.6.2 (AGENT_VERSION 0.6.2) on portable Python 3.4.4 @ C:\Python34, agent at C:\rvmc\rvmc_agent.py. Autostart is a SINGLE unified HKLM Run value rvmc-agent=C:\Python34\pythonw.exe C:\rvmc\rvmc_agent.py --lanes --port 9009 --poll (--lanes serves BOTH transports from one process; --poll arms the outbound gateway-derived rung, inert until poll_rung_fallback_enable). vioser primary (host-only AF_UNIX de.zkm.rvmc.agent.0, no guest net), TCP9009 fallback over rtl8139; drivers staged C:\drv\{qxl,virtio}, rtl8139+ide, DevicePath+signing relaxed. Rebaked to 0.6.2 on 2026-07-31 (ad-hoc overlay build committed via qemu-img convert after the first orchestration run was orphaned mid-build; agent + hash + --poll verified, vioser lane serves 0.6.2); pre-rebake golden backed up winxp-fresh-golden.qcow2.bak-prerebake-20260731-2307. Originally built from-ISO 2026-06-21.'
+- id: mac9-installer
+  name: Mac OS 9.2.2 Installer (PPC)
+  path: unused-blank-disk
+  os: mac-os-9
+  agent: false
+  hw:
+    arch: ppc
+    machine: mac99
+    emulator: /opt/qemu-screamer/bin/qemu-system-ppc
+    cpu_model: g4
+    memory_mb: 768
+    vcpus: 1
+    clock: localtime
+    boot_dev: cdrom
+    boot_iso: /home/scharc/vmctl/state/mac922-bringup/MacOS_9.2.2.iso
+    blank_disk_gb: 2
+    agent_channel: false
+    virtio_serial: false
+    usb_tablet: false
+    memballoon: none
+  notes: PPC/mac99 under the screamer qemu fork (TCG, OpenBIOS, no Mac ROM). Boots MacOS_9.2.2.iso as the install CD onto a blank 2G qcow2; a human at noVNC clicks Drive Setup->Initialise->install (headless mouse can't drive the Initialize button - research/33c). Extract->golden = flatten the overlay after install. research/33b, /38, /40.
+- id: mac9
+  name: Mac OS 9.2.2 Base
+  path: mac9-922-agent-tablet-golden.qcow2
+  os: mac-os-9
+  agent: true
+  hw:
+    arch: ppc
+    machine: mac99
+    emulator: /opt/qemu-screamer/bin/qemu-system-ppc
+    cpu_model: g4
+    via: cuda
+    memory_mb: 768
+    vcpus: 1
+    clock: localtime
+    boot_dev: hd
+    usb_tablet: true
+    prom_env:
+    - auto-boot?=true
+    - boot-args=-v
+    - vga-ndrv?=true
+    agent_channel: false
+    virtio_serial: false
+    memballoon: none
+  notes: 'golden: flattened from a completed Mac OS 9.2.2 install on rvmc-demo-6128a2 (qemu-img check clean). OS cleanly shut down (keyboard power-key -> Ausschalten) so the HFS+ volume is unmounted-clean -> clones do NOT disk-scan on boot. PPC/mac99 under the screamer qemu fork (TCG, OpenBIOS, no Mac ROM). boot_dev=hd: boots the installed system from HD to the OS 9.2.2 desktop (VERIFIED; ~3-4 min to desktop under TCG - be patient, the screen sits on the OpenBIOS ''Trying hd:'' text for ~2 min before OS 9 takes the framebuffer). NO blank_disk_gb, NO boot_iso. MOUSE (research/48): machine switched to via=cuda + usb-tablet (the prerequisites of the native-mouse fix). The host-only Elliot-Nunn nvramrc tablet-driver blob was TRIED and REJECTED on this Screamer build - it boots OpenBIOS clean but crashes/exits OS 9 at extension-load (~230s) every run, while via=cuda+usb-tablet WITHOUT the blob boots reliably to the desktop. So the nvramrc is intentionally NOT in prom_env. Without a tablet driver OS 9 does not track the usb-tablet (research/48 sec.1.2), so the noVNC pointer is still offset/non-tracking; the pointer-pad / QMP-drive remains the fallback. To get the native 1:1 mouse, bake the guest-side kanjitalk755 USBTabletINIT into the System Folder and re-flatten (research/48 Option D / sec.3.4). Keep mac9-installer for fresh installs. AGENT (research/64, 2026-06-22): this golden has the USBTabletINIT 1:1 mouse baked AND two faceless autostart agents — RvmcMainApp on :9610 (full MacPython 2.3.3 toolset: screenshot/process_list/launch/quit/read/write/exec) + RvmcCtlApp on :9611 (independent never-touch recovery channel). Reached over the libvirt NAT (HTTP JSON-RPC, not the vioser channel; agent_channel stays false). Force-off-safe (pre-compiled+locked .pyc, no runtime writes); boot/shutdown breadcrumb at rvmc_breadcrumb.txt reports prev=CLEAN/DIRTY. Built by build_two_apps.py (copy PythonInterpreter -> 2 distinct-creator faceless apps). NOTE: NAT NIC needs a per-instance tap on virbr0 (raw-cmdline -netdev tap, NOT a managed <interface> - see domain.xml.j2).'
+- id: win10
+  name: Windows 10 Base
+  path: win10-golden.qcow2
+  os: windows-10
+  agent: true
+  hw:
+    disk_bus: ide
+    nic_model: e1000
+    video: qxl
+    memory_mb: 4096
+    vcpus: 4
+    clock: localtime
+    hyperv: true
+    usb_tablet: true
+    agent_channel: true
+    virtio_serial: true
+  notes: 'golden (agent-capable): Win10 22H2 x64 (10.0.19045), passwordless local-admin (win10-golden\admin) autologon, BIOS/MBR; QXL display. SHARED agentbox (guest-agent/rvmc_agent.py, IDENTICAL to XP/Win7) on Python 3.12.8 x64; virtio-win vioser driver INSTALLED via pnputil (WHQL-signed -> silent, PCI\VEN_1AF4&DEV_1003). Autostart is an ELEVATED scheduled task (rvmc-agent, RunLevel HighestAvailable, logon+boot) NOT the HKLM Run key, because under UAC admin-approval-mode the Run key starts the agent unelevated; task runs: pythonw C:\rvmc\rvmc_agent.py --virtio de.zkm.rvmc.agent.0 --port 9009. vioser primary (host-only AF_UNIX, no guest net), TCP9009 fallback; driver staged C:\drv\vioser. Verified on a fresh clone with NIC DETACHED: system_info/whoami/event-log/screenshot all reachable over vioser, agent elevated. Prev golden backed up win10-golden.qcow2.bak.'
+- id: win2000
+  name: Windows 2000 Professional SP4 Base
+  path: win2000-golden.qcow2
+  os: windows-2000
+  agent: true
+  hw:
+    disk_bus: ide
+    nic_model: rtl8139
+    video: cirrus
+    memory_mb: 1024
+    vcpus: 1
+    clock: localtime
+    hyperv: false
+    vgamem_mb: 16
+    agent_channel: false
+    virtio_serial: false
+    memballoon: none
+  notes: 'golden: Win2000 Pro SP4 (en, VLK RBDC9-...). CONSERVATION BASE: single passwordless Administrator with autologon (AutoAdminLogon=1, DefaultUserName=Administrator, DefaultDomainName=RVMC2000, empty DefaultPassword, no AutoLogonCount). cirrus in-box driver @ 1024x768x16 (no VBEMP), rtl8139 in-box NIC. AGENT: py2.7 port (guest-agent/win2000/, AGENT_VERSION 0.6.2-win2000) on Python 2.7.6 @ C:\Python27, autostart HKLM Run (rvmc-agent=--port 9009). TRANSPORT IS TCP-9009 OVER THE GUEST NIC (no virtio-serial driver on Win2000) -> controller must reach the agent at guest_ip:9009, NOT a vioser unix socket (needs a TCP-agent branch like mac9; agent_channel/virtio_serial false so no broken channel is wired). Media: SP4 retail ISO byte-patched SETUPP.INI Pid 51873000->270 (VLK channel), boot sector intact. Built on vmctl-lab 2026-07-18 from win2000-sp4-vlk.iso. research/43 + memory win2000-golden-build.'
+- id: win81
+  name: Windows 8.1 Pro Base
+  path: win81-golden.qcow2
+  os: windows-8.1
+  agent: true
+  hw:
+    disk_bus: ide
+    nic_model: e1000
+    video: qxl
+    memory_mb: 4096
+    vcpus: 2
+    clock: localtime
+    hyperv: true
+    usb_tablet: true
+    agent_channel: false
+    virtio_serial: false
+    memballoon: none
+  notes: 'golden (agent-capable): Win8.1 Pro x64 (6.3.9600, en_windows_8.1_with_update). Modern-Windows path like win10 (NOT win2000). Fully unattended from-ISO install via autounattend.xml on a FAT12 floppy (A:); passwordless local admin (win81-golden\admin) autologon, BIOS/MBR single active NTFS primary, en-US throughout, QXL display, e1000 in-box NIC. SHARED agentbox guest-agent/rvmc_agent.py (IDENTICAL to XP/Win7/Win10) on Python 3.12.8 x64 @ C:\Python312. GOTCHA: Python 3.12 needs the Universal C Runtime, which stock Win8.1 lacks -> its bundled ucrt package fails 0x80070643 and rolls back; FIX = install KB2999226 (Windows8.1-KB2999226-x64.msu) via wusa FIRST, then Python installs cleanly (root-cause fix, no downgrade). Autostart = ELEVATED scheduled task rvmc-agent (LogonTrigger, InteractiveToken win81-golden\admin, RunLevel HighestAvailable) NOT the HKLM Run key (UAC would start it unelevated -> screenshot/HKLM writes break); task runs pythonw C:\rvmc\rvmc_agent.py --lanes --port 9009. TRANSPORT IS TCP-9009 OVER THE GUEST NIC: vioser is NOT wired because the virtio-win w8.1 AND 2k12R2 vioser catalogs fail Win8.1 pnputil validation (the hash for the file is not present in the specified catalog file; DISM /online /add-driver unsupported on 8.1) -> controller must reach the agent at guest_ip:9009, NOT a vioser unix socket (agent_channel/virtio_serial false so no broken channel is wired, same pattern as win2000). VERIFIED post-reboot (autologon + scheduled task auto-return): system_info WIN81-GOLDEN / py 3.12.8 / agent 0.6.2 / Windows-8.1-6.3.9600, whoami win81-golden\admin, ELEVATED (HKLM write ok), agent GDI screenshot 2359350-byte BMP returned over TCP (interactive session). Built on vmctl-lab 2026-07-18 from win81.iso. Artifacts guest-agent/win81/. research/43.'
+- id: win11
+  name: Windows 11 Base
+  path: win11-golden.qcow2
+  os: windows-11
+  agent: true
+  hw:
+    disk_bus: ide
+    nic_model: e1000
+    video: qxl
+    memory_mb: 4096
+    vcpus: 4
+    clock: localtime
+    hyperv: true
+    vgamem_mb: 64
+    agent_channel: true
+    virtio_serial: true
+    memballoon: none
+  notes: "golden (agent-capable): Win11 Pro 22H2 x64 (10.0.22621), no-TPM BIOS/MBR, passwordless local-admin autologon, QXL, e1000. Modern-Windows path like win10. SHARED agentbox on Python 3.12.8; vioser primary (de.zkm.rvmc.agent.0) + TCP-9009 fallback; ELEVATED scheduled task autostart. VERIFIED vioser-only (NIC detached). Built 2026-07-18. guest-agent/win11/, research/43."
+- id: osx-tiger
+  name: Mac OS X 10.4 Tiger Base (PPC)
+  path: osx-tiger-golden.qcow2
+  os: mac-os-x-tiger
+  agent: true
+  hw:
+    arch: ppc
+    machine: mac99
+    emulator: /opt/qemu-screamer/bin/qemu-system-ppc
+    cpu_model: g4
+    via: pmu
+    memory_mb: 1024
+    vcpus: 1
+    clock: localtime
+    boot_dev: hd
+    usb_tablet: true
+    prom_env:
+    - auto-boot?=true
+    - vga-ndrv?=true
+    agent_channel: false
+    virtio_serial: false
+    memballoon: none
+  notes: "golden: Mac OS X 10.4.11 Tiger PPC under the screamer qemu fork (mac99 g4, via=pmu, TCG). sungem NIC on virbr0 NAT via per-instance tap (raw cmdline, guest_ip by MAC from dnsmasq leases -- same as mac9). AGENT: tiger_agent.py (MacPython 2.3.5, AGENT_VERSION 0.6.2-tiger) on TCP-9009 over the NAT NIC -- LEGACY-TCP tier via tcp_helper (os != mac-os-9 so it does NOT route to the mac9 HTTP helper), wire-identical NDJSON to the mainline agent. agent_channel/virtio_serial false. Built on vmctl-lab 2026-07-18. state/tiger-build/."
+- id: win98
+  name: Windows 98 SE Base
+  path: win98-golden.qcow2
+  os: windows-98
+  agent: true
+  hw:
+    disk_bus: ide
+    nic_model: ne2k_pci
+    video: cirrus
+    memory_mb: 512
+    vcpus: 1
+    clock: localtime
+    hyperv: false
+    vgamem_mb: 16
+    usb_tablet: false
+    agent_channel: false
+    virtio_serial: false
+    memballoon: none
+  notes: "golden: Windows 98 SE (en, 4.10.2222A), registered vmctl/ZKM. CONSERVATION BASE. Substrate pc-i440fx/SeaBIOS, IDE hda, cirrus @640x480, ne2k_pci NIC (Realtek RTL8029(AS)), 512MB, 1 vcpu, localtime. CRITICAL BUILD RECIPE (all three needed for working networking): (1) ne2k_pci NOT pcnet -- pcnet is enumerated only w/ ACPI-HAL but its Win98 driver HANGS boot on this substrate; ne2k RTL8029 driver is stable. (2) install with setup /p j (FORCE ACPI HAL) -- without it Win98 uses the PnP-BIOS HAL which does NOT enumerate the PCI bus (Device Manager: no Network adapters, Plug-and-Play-BIOS carries a yellow-!), so NO NIC is ever detected and MSBATCH [Network] is silently skipped. /p j -> ACPI HAL -> PCI bus enumerated -> ne2k detected -> Client+TCP/IP+DHCP bound natively. Domain MUST keep <acpi/> (template already emits acpi+apic). (3) install on TCG (qemu, pentium3) then apply patcher9x (JHRobotics 0.9.91: VMM/NTKERN/NDIS/win.com) then run on KVM -- the NIC driver hangs boot on TCG (interrupt timing) but is fine on KVM; unpatched KVM Kernel32-GPFs on AMD Zen. AUTOLOGON: Primary Network Logon set to Windows Logon + blank password -> boots straight to desktop, no network-password dialog. AGENT (mandatory): py2.5 port guest-agent/win98/ (AGENT_VERSION 0.6.2-win98) on PORTABLE Python 2.5.4 @ C:\\Python25 (Win98 has NO MSI) + vendored simplejson @ C:\\rvmc\\simplejson. Autostart HKLM Run (rvmc-agent=C:\\Python25\\pythonw.exe C:\\rvmc\\rvmc_agent.py --port 9009). TRANSPORT IS TCP-9009 over the guest NIC (no virtio-serial on 9x) -> controller reaches guest_ip:9009 via tcp_helper (guest_ip from domifaddr/dnsmasq lease). agent_channel/virtio_serial false. VERIFIED host->guest: initialize serverInfo.version 0.6.2-win98 + system_info python 2.5.4 platform Windows-98-4.10.2222. Working agent tools: system_info, read_file/write_file/delete_file/list_dir, screenshot(ctypes GDI). DEGRADED on 9x (substrate): run_shell + python + kill_process (Win98 subprocess/w9xpopen -> WindowsError(0); no taskkill), reg_read/reg_write (no reg.exe), list_processes (no tasklist) -- return clean errors. MSDOS.SYS AutoScan=0+BootDelay=0 (no ScanDisk on force-off clones). Build assets state/win98-build/ (win98-install.xml=/p j ACPI install, win98-kvm.xml=run) + win98-agentbox/. See guest-agent/win98/README.md, memory win98-golden-build."
+- id: macos-10.6-snowleopard
+  name: Mac OS X 10.6 Snow Leopard
+  path: macos-10.6-golden.qcow2
+  os: macos-10.6
+  agent: true
+  hw:
+    macos: true
+    machine: q35
+    arch: x86_64
+    cpu_model: Penryn
+    cpu_features: [sse4.1, sse4.2, ssse3]
+    cpu_vendor: Intel
+    loader: /usr/share/ovmf/OVMF.fd
+    smc: true
+    osk: ourhardworkbythesewordsguardedpleasedontsteal(c)AppleComputerInc
+    disk_bus: sata
+    nic_model: e1000
+    video: vmvga
+    memory_mb: 4096
+    vcpus: 2
+    clock: utc
+    usb_tablet: true
+    virtio_serial: false
+    agent_channel: false
+    memballoon: none
+    aux_disks:
+    - path: /home/scharc/vmctl/research-vm-controller/bases/opencore-SLeopard.qcow2
+      bus: sata
+      boot: 1
+  notes: "golden: Mac OS X 10.6.3 Snow Leopard Intel; OpenCore->OVMF->Penryn+applesmc; vmware-svga (host QMP screenshots); agent TCP:9009 legacy tier. Moved to vmctl-lab 2026-07-30. Runs a Max/MSP artwork (Max 5.1.8 Runtime)."

@@ -1,0 +1,17 @@
+# Install:  pipx install pre-commit && pre-commit install
+# Scans staged changes for secrets before every commit, using .gitleaks.toml.
+repos:
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.30.1
+    hooks:
+      - id: gitleaks
+
+  # Lint + format gate, mirroring CI's `python` job (ruff check + ruff format --check).
+  # Pinned to the same ruff as poetry.lock (0.15.22) so the hook and CI agree byte-for-byte
+  # and format drift can't slip through a local merge and wedge the superproject auto-bump.
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.15.22
+    hooks:
+      - id: ruff
+        args: [--fix]
+      - id: ruff-format

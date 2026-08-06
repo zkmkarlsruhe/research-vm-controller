@@ -1,0 +1,15 @@
+# gitleaks config for research-vm-controller.
+# Keeps the default rule pack and suppresses two verified non-secrets so CI / pre-commit
+# stays green and a future REAL leak isn't buried under known noise.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "LiteLLM /key/generate doc example — literal placeholder, not a real token"
+paths = ['''research/06-webide-ai-mcp\.md''']
+regexes = ['''Bearer sk-master-\.\.\.''']
+
+[[allowlists]]
+description = "Win98 product key is externalized via render-msbatch.sh; the template only carries the marker"
+paths = ['''guest-agent/win98/MSBATCH\.INF\.template''']
+regexes = ['''@WIN98_PRODUCT_KEY@''']

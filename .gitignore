@@ -1,0 +1,54 @@
+__pycache__/
+*.pyc
+*.pyo
+.DS_Store
+*.swp
+.venv/
+venv/
+
+# agent worktrees + local scratch (full repo copies — never commit)
+.claude/
+
+# build artifacts + local data (these live on the node, not in git)
+web/node_modules/
+web/dist/
+web/openapi.json
+web/*.tsbuildinfo
+rvmc/static/
+# the golden binaries in bases/ stay node-local (also caught by *.qcow2/*.iso below),
+# but the catalog manifest is tracked config — deployed by `git pull` (vmctl-deploy/deploy.sh).
+bases/*
+!bases/catalog.yaml
+state/
+isos/
+*.iso
+*.qcow2
+captures/
+
+# controller runtime state (registry, rendered libvirt XML, overlays) — node-local
+.rvmc/
+
+# live-ops edit backups created on the node during hotfixes — never source
+*.bak-*
+*.preflip
+*.pretokenrouter
+
+# stack secrets
+deploy/.env
+deploy/crowdsec/bouncer.key
+
+# sidecar / spawner generated Traefik dynamic config (runtime state, not source)
+deploy/traefik/dynamic/tls.yml
+deploy/traefik/dynamic/project_*.yml
+deploy/traefik/certs/
+
+# rotation backups (secrets) — never commit
+deploy/.env.bak*
+.config-backups/
+*.bak
+*.bak.*
+*cutover-bak*
+dynamic.bak.*/
+
+# Rendered from MSBATCH.INF.template by render-msbatch.sh (carries the real Win98 key)
+guest-agent/win98/MSBATCH.INF

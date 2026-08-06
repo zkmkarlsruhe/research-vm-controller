@@ -1,0 +1,107 @@
+[project]
+name = "research-vm-controller"
+version = "0.1.0"
+description = "Research workbench for born-digital-art conservation: clone legacy-OS VMs into project realms, work in-browser, build plugins with AI."
+authors = [{ name = "Marc Schütze", email = "mschuetze@zkm.de" }]
+license = "MIT"
+readme = "README.md"
+requires-python = ">=3.11,<4.0"
+dynamic = ["dependencies"]  # deps stay in [tool.poetry.dependencies] (path-dep + caret constraints)
+
+[project.scripts]
+rvmc = "rvmc.cli:main"
+
+[tool.poetry]
+packages = [{ include = "rvmc" }]
+# Ship the revival-technique catalog DATA inside the wheel (loaded via Path(__file__).parent when
+# installed — same as autopsy's runtime-catalog.yaml).
+include = [
+    { path = "rvmc/techniques/technique-catalog.yaml", format = ["sdist", "wheel"] },
+]
+
+[tool.poetry.dependencies]
+pyyaml = ">=6.0"               # revival-technique catalog + rvmc.yaml config
+vmctl-core = { path = "../vmctl-core", develop = true }
+fastapi = "^0.139.0"
+uvicorn = { extras = ["standard"], version = "^0.51.0" }
+websockify = ">=0.11"
+mcp = ">=1.2"
+python-multipart = ">=0.0.7"   # FastAPI multipart form parsing (file uploads)
+redis = ">=5.0"                # read per-project wbc crawl status / cache stats from the proxy's redis
+pycrdt = ">=0.10"              # Yjs CRDT (Rust yrs binding) for real-time collaborative per-project Notes
+pydantic-ai = "^2.0"
+
+[tool.poetry.group.dev.dependencies]
+pytest = "^9.0.0"
+httpx = "^0.28.0"
+ruff = "^0.15.0"
+mypy = "^2.0.0"
+
+[build-system]
+requires = ["poetry-core>=2.0"]
+build-backend = "poetry.core.masonry.api"
+
+# ---------------------------------------------------------------------------
+# ruff — lint + format
+# ---------------------------------------------------------------------------
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+# The in-guest agent now lives in the sibling repo `vmctl-guest-agent` (its ancient-runtime
+# forks are validated in-guest, not by a modern linter). rvmc no longer ships it.
+extend-exclude = ["research", "build-proof", "docs", "web"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF", "TID"]
+ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+# tests legitimately import pydantic_ai to exercise the agent seam (TID251).
+"tests/*" = ["B", "TID251"]
+
+# Seam: pydantic_ai is the agent framework, confined to rvmc/agent.py (the rvmc-owned analyst loop).
+# The rest of rvmc stays framework-free — every other pydantic_ai import fails `ruff check`. Same
+# posture the autopsy service enforces around reason/. The intra-agent imports carry `# noqa: TID251`.
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"pydantic_ai".msg = "pydantic_ai may be imported ONLY inside rvmc/agent.py (the agent loop). The rest of rvmc stays framework-free."
+
+# FastAPI dependency-injection markers are evaluated as argument defaults by design;
+# they are not the mutable/expensive defaults B008 targets. Treat them as immutable.
+[tool.ruff.lint.flake8-bugbear]
+extend-immutable-calls = [
+    "fastapi.Depends",
+    "fastapi.Query",
+    "fastapi.Path",
+    "fastapi.Body",
+    "fastapi.Form",
+    "fastapi.File",
+    "fastapi.Header",
+    "fastapi.Cookie",
+    "fastapi.Security",
+    # all-defaults Pydantic request-body models used as optional body params
+    "rvmc.api.PeriodicBody",
+    "rvmc.api.RecordBody",
+    "rvmc.api.AudioCaptureBody",
+]
+
+[tool.ruff.format]
+docstring-code-format = true
+
+# ---------------------------------------------------------------------------
+# mypy — static type-checking (gradual/lenient: catch real errors without
+# demanding full annotation of the legacy surface)
+# ---------------------------------------------------------------------------
+[tool.mypy]
+python_version = "3.11"
+ignore_missing_imports = true
+# The Win2000 (py2.7), Win98 (py2.5), Tiger (Mac OS X 10.4 / py2.3) and Snow Leopard
+# (Mac OS X 10.6 / py2.6) agents use py2-only syntax (`except E, e:`, `exec x in ns`,
+# the `unicode` builtin) that a py3.11 mypy cannot parse. The py3.4 XP agent
+
+[[tool.mypy.overrides]]
+# The installed numpy ships py3.12+ `type` statements in its .pyi stubs, which mypy cannot
+# parse under python_version 3.11 (our supported floor). rvmc does not type-check numpy
+# itself — skip following its stubs rather than raise the target version.
+module = "numpy.*"
+follow_imports = "skip"
+follow_imports_for_stubs = true

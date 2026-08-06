@@ -1,0 +1,271 @@
+version: 1
+schema: revival-technique/v1
+
+# ─────────────────────────────────────────────────────────────────────────────────────────────────
+# Revival technique library — the rvmc agent's data-driven playbook.
+#
+# Each technique is a named, reusable recipe the agent picks when it hits a specific revival problem.
+# The agent sees the INDEX (id + when_to_use) in its system prompt, then calls `revival_technique(id)`
+# for the full recipe before acting. Add a technique = add a YAML entry here; no code change.
+#
+# FIELD SCHEMA (one technique entry):
+#   id           required. stable kebab-case id (the only hard-required key).
+#   name         human label.
+#   aliases      synonyms an agent/human might name the problem by (selection aid).
+#   when_to_use  ONE line: the trigger/symptom that should make the agent reach for this. Shown in the menu.
+#   problem      what failure mode this addresses.
+#   tools        the rvmc capability (tool) names this technique drives — so the agent knows what to call.
+#   steps        ordered [{order, action, detail}] — opaque to the loader; the agent follows them.
+#   caveats      [{risk, ...}] fidelity/gotcha notes.
+#   guidance     free-text imperative prose, injected VERBATIM when the agent picks this technique.
+#   notes        disambiguation / references.
+#
+# `_fallback` (bottom) is REQUIRED: the open-world tail used when no named technique fits.
+# ─────────────────────────────────────────────────────────────────────────────────────────────────
+
+techniques:
+  # ═══════════════════════════════════════════════════════════════════════════ diagnosis (why won't it run)
+  - id: diagnose-wont-run
+    name: It won't run → find WHY before you fix
+    aliases: [won't start, wont run, black screen, blank screen, crashes on launch, exits immediately, hangs, frozen, nothing happens, fails to launch, broken, diagnose, why is it failing]
+    when_to_use: you launched the work but it did NOT come up healthy (verify_running not alive, a black/blank/frozen screen, an error dialog, or it exits immediately) — diagnose the CAUSE before choosing a fix
+    problem: >
+      The work was started but is not running properly. Jumping straight to a fix wastes steps and can
+      mask (or corrupt) the real cause. First gather the failure signals and form ONE specific hypothesis
+      for WHY it won't run, then pick the matching fix technique.
+    tools: [check_running, visual_liveness, read_screen, read_logs, launch_probe, capture_summary, instance_capabilities, autopsy_report]
+    steps:
+      - {order: 1, action: classify, detail: "call `check_running` — read alive, renders (alive/uncertain/dead — valid even on an agentless guest), and endpoints.missed. This tells you which failure class you're in."}
+      - {order: 2, action: did-it-spawn, detail: "if it FAILED TO START, `launch_probe` the launch command — it returns spawned?, exit_code, stderr, and `candidate_missing` (a DLL/runtime the error names). On Windows NT (XP..7) `read_logs` adds the event log (win9x / Mac OS 9 / DOS have NO event log)."}
+      - {order: 3, action: read-the-screen, detail: "`read_screen` — the framebuffer OCR'd to TEXT + window titles + `candidate_missing`. A modal error names the cause verbatim (a missing DLL/shared library, a runtime not installed, a licence/date check, a codec). On Mac OS 9 the 'could not be opened because XYZ could not be found' dialog names the missing library. Works on EVERY tier, and the ONLY signal on an agentless guest."}
+      - {order: 4, action: black-or-frozen, detail: "process up but `rendering` uncertain + a black/blank or unchanging screen → a display/resolution/driver issue OR the work is BLOCKED waiting (step 5). Check `list_resolutions`/`set_resolution`; on a projector confirm you launched the real entry point, not its installer."}
+      - {order: 5, action: waiting-on-network, detail: "`capture_summary` — if it repeatedly reaches a dead host (endpoints.missed, timeouts) the work is HANGING on a phone-home; that's the cause, not a crash."}
+      - {order: 6, action: hypothesise-then-route, detail: "state the CAUSE in one line, cite the signal, and route to the fix: missing runtime → supply-the-missing-runtime; missing DLL/asset/file → legacy-file-delivery; dead HTTP backend → dead-host-archive-replay (raw socket → raw-socket-transparent-intercept; drifted-but-live → live-endpoint-reshim); needs a GUI action → drive-the-gui-per-os; crashy/needs a watchdog → build-guest-autoheal; no signal converges → _fallback + record_revival(false)."}
+    caveats:
+      - {risk: "the in-guest tools vary by tier — call `instance_capabilities` and use only what THIS guest supports. `guest_event_log` is Windows-NT-only; win9x has a thin agent; Mac OS 9 has no shell/send-keys (drive it with `guest_run` osascript/MacPython); DOS is fully agentless."}
+      - {risk: "an agentless guest (DOS) has NO process list, event log or shell — diagnose from `read_screen` + `capture_summary` + `visual_liveness` only. `read_screen` (OCR) and `visual_liveness` work on every tier incl. Mac OS 9, so the on-screen dialog is always readable."}
+      - {risk: "do not guess a fix before a signal points to the cause — a mislabelled cause burns steps and can corrupt the VM. If nothing converges, say so and flag for a human."}
+    guidance: >
+      Diagnose, THEN fix. The failure class comes from `check_running`: (a) the process never spawned =
+      failed to start → `launch_probe` the launch, read `read_logs` / the on-screen dialog; (b) process up
+      but not rendering (black/frozen) = a display problem or blocked-on-something; (c) reaching a dead host
+      = hanging on the network; (d) an error dialog = the cause is written on screen, `read_screen` it. Use
+      the eyes/ears/eval faculties — `read_screen` (see the screen, every tier), `read_logs` + `capture_summary`
+      (hear logs + network), `launch_probe` + `check_running` (eval). Form ONE specific hypothesis and cite
+      the signal that supports it, then pick the matching fix technique. If the signals don't converge on a
+      cause, use `_fallback` and record the blocker precisely rather than forcing a confident wrong fix.
+    notes: >
+      The diagnosis front-door: reach for it whenever a launch does not come up healthy, BEFORE any fix
+      technique. It finds the cause; the fix techniques (supply-the-missing-runtime, legacy-file-delivery,
+      dead-host-archive-replay, drive-the-gui-per-os, …) resolve it.
+
+  # ═══════════════════════════════════════════════════════════════════════════ dead web, replay
+  - id: dead-host-archive-replay
+    name: Dead host → serve from the web archive
+    aliases: [dead server, 404, dead url, phone home, wayback, pywb, archive replay, dead backend]
+    when_to_use: the work fetches a host/URL that is GONE (404/NXDOMAIN/timeout) and any period-correct response will do
+    problem: >
+      A born-digital work reaches out to a backend that no longer exists. Without a response it hangs,
+      shows an error, or renders empty. The original DATA is only recoverable from an archive.
+    tools: [autopsy_report, capture_start, capture_summary, wbc_enable, wbc_apply_guest_proxy, wbc_install_guest_ca]
+    steps:
+      - {order: 1, action: identify, detail: "read `autopsy_report` network_endpoints + run the work with `capture_start`/`capture_summary` to see exactly which dead hosts it reaches at runtime"}
+      - {order: 2, action: enable, detail: "`wbc_enable` the project's wayback-cache proxy, set to the work's era date"}
+      - {order: 3, action: point-guest, detail: "`wbc_apply_guest_proxy` so the guest's HTTP(S) goes through the archive proxy; `wbc_install_guest_ca` if it uses HTTPS (else cert errors)"}
+      - {order: 4, action: verify, detail: "re-run; `capture_summary` should now show 200s served from the archive instead of dead-host failures"}
+    caveats:
+      - {risk: "archive coverage is partial — a URL with no snapshot is still dead; note it as a restoration target"}
+      - {risk: "a raw-socket client that IGNORES the proxy won't be helped here → use raw-socket-transparent-intercept instead"}
+    guidance: >
+      This is the DEFAULT move for a dead backend when the work only needs *some* period-correct response.
+      Confirm the real runtime endpoints from a live capture, not just the static report — works assemble
+      URLs at runtime. If the work needs LIVE data (not a frozen snapshot) and the endpoint still exists in
+      a changed form, use live-endpoint-reshim instead. If it speaks HTTPS, the guest CA install is not
+      optional — without it the proxy's MITM cert is rejected and you'll misread it as "still dead".
+
+  # ═══════════════════════════════════════════════════════════════════════ live-but-drifted endpoint
+  - id: live-endpoint-reshim
+    name: Live-but-drifted endpoint → legacy-contract shim
+    aliases: [shim, http to https, redirect, format change, api moved, live data, reformat, protocol drift]
+    when_to_use: the data source still EXISTS and is needed LIVE, but the endpoint drifted (http→https redirect, URL moved, HTML/format changed) so the period client can't read it
+    problem: >
+      The work needs live data that is still published, but the endpoint changed underneath it: an
+      http→https 301 the old client won't follow, a moved path, or a reformatted response its parser no
+      longer matches. Archive replay is wrong here — the work wants CURRENT data, not a 2011 snapshot.
+    tools: [autopsy_report, capture_start, capture_summary, guest_write_file, guest_run, wbc_apply_guest_proxy]
+    steps:
+      - {order: 1, action: lift-contract, detail: "from `autopsy_report` + a live `capture_summary`, extract the EXACT request the work makes (URL, path, query) and the EXACT response shape its parser expects (field labels, spacing, units) — the legacy contract"}
+      - {order: 2, action: find-live-source, detail: "locate the modern feed that still carries the same data (a new URL, a machine-readable feed replacing a scraped page)"}
+      - {order: 3, action: build-shim, detail: "stand up a tiny local server that fetches the live source and re-emits it in the LEGACY response format, byte-faithful enough that the work's parser matches (validate against the work's own regex/parse)"}
+      - {order: 4, action: redirect, detail: "point the guest at the shim for the original host — /etc/hosts (or DNS) → the shim's address, or route via the proxy; the work stays UNCHANGED"}
+      - {order: 5, action: verify, detail: "run the work; confirm it now animates/updates from live data, and `capture_summary` shows it reaching the shim not the dead URL"}
+    caveats:
+      - {risk: "byte fidelity: fixed-width / positional parsers key on exact spacing & units — reproduce the legacy format precisely or values land wrong (feet vs metres, integer-only extraction)"}
+      - {risk: "old guest may lack modern TLS (e.g. OSX 10.6 = OpenSSL 0.9.8) — it can't fetch the live https source itself; run the fetch on a modern helper and feed the shim over plain-http/LAN"}
+      - {risk: "keep the work's own offline/recorded fallback if it has one — it's a first-class preservation artifact"}
+    guidance: >
+      This PRESERVES the original work (its logic/servo/render pipeline untouched) and repairs only the dead
+      dependency — the minimal-intervention cousin of dead-host-archive-replay. The crux is the legacy
+      CONTRACT: reproduce the exact response format the work's parser expects, and validate the shim's output
+      against the work's own extraction (its regex/parse), not by eye. If the guest can't do modern TLS,
+      split it: a modern-side fetcher writes a cache, the on-guest shim serves from that cache. Reference
+      implementation: a live-endpoint-reshim conservation plugin's shim (a period patch's dead scrape
+      re-served in its expected HTML layout from a live machine-readable feed).
+
+  # ═══════════════════════════════════════════════════════════════ proxy-ignoring raw-socket clients
+  - id: raw-socket-transparent-intercept
+    name: Proxy-ignoring net client → transparent intercept
+    aliases: [director getnettext, flash urlloader, winsock, ignores proxy, raw socket, no proxy setting]
+    when_to_use: a period net client makes raw socket calls that BYPASS the guest HTTP proxy setting (Director net Xtras, Flash URLLoader, Java applets, bare Winsock)
+    problem: >
+      Setting the guest proxy does nothing because the client opens raw TCP:80 sockets directly and never
+      reads the system proxy — so dead-host-archive-replay can't catch its traffic.
+    tools: [autopsy_report, capture_start, capture_summary, wbc_enable]
+    steps:
+      - {order: 1, action: confirm, detail: "capture shows outbound tcp:80 to a dead host even WITH the guest proxy applied → it's ignoring the proxy"}
+      - {order: 2, action: enable-wbc, detail: "`wbc_enable` so there's an archive forward-proxy to relay into"}
+      - {order: 3, action: transparent-redirect, detail: "engage the stack-level transparent HTTP intercept (rvmc/transparent.py): an iptables NAT PREROUTING DNAT per guest redirects outbound :80 to a listener that reconstructs the absolute URI and relays into the project's wbc proxy"}
+      - {order: 4, action: verify, detail: "re-run; capture shows the calls now resolve via the archive instead of dying at the dead host"}
+    caveats:
+      - {risk: "HTTPS raw sockets can't be transparently rewritten without a cert the client trusts — this technique is for plain-http period clients"}
+      - {risk: "this is a stack/host-level networking change (iptables), not a per-guest proxy toggle"}
+    guidance: >
+      Reach for this only after dead-host-archive-replay's guest proxy visibly fails to catch the traffic.
+      It targets the classic offenders — Director getNetText/gotoNetPage, Flash URLLoader, Java applets,
+      raw Winsock — that hardcode socket calls. It intercepts at the network layer beneath the client, so
+      the work needs no proxy awareness at all.
+
+  # ═══════════════════════════════════════════════════════════════════════ missing runtime / externals
+  - id: supply-the-missing-runtime
+    name: Missing runtime/externals → supply from the tools library
+    aliases: [missing dll, runtime not found, plugin missing, external, red object, needs installer, dependency]
+    when_to_use: the entry point won't launch (or a component is broken/red) because a required runtime, library, or external is not installed in the guest
+    problem: >
+      The work depends on a runtime/plugin/external (a period player, a codec, a Max external, a DLL) that
+      isn't on the golden. It fails to start, or loads with a broken component.
+    tools: [autopsy_report, helpers_suggestions, helpers_add, guest_install_from_cd, datalink_build, guest_run]
+    steps:
+      - {order: 1, action: identify, detail: "`autopsy_report` names the runtime/deps; `helpers_suggestions` lists matching tools-library artifacts + gaps"}
+      - {order: 2, action: stage, detail: "`helpers_add` copies the needed runtime/tool onto the artwork drive"}
+      - {order: 3, action: deliver, detail: "get it into the guest: `guest_install_from_cd`, or `datalink_build`+attach for legacy OSes with no share support"}
+      - {order: 4, action: install, detail: "run the installer / place the DLL or external beside the entry point via `guest_run`"}
+      - {order: 5, action: relaunch, detail: "re-launch the entry point; confirm the previously-missing component now loads"}
+    caveats:
+      - {risk: "install the MATCHING major version — a wrong runtime major runs but changes behaviour/semantics"}
+      - {risk: "third-party externals/plugins are identity-defining; a generic substitute may render differently"}
+    guidance: >
+      Prefer resolving from the curated tools-library over hunting installers ad hoc. The autopsy report's
+      candidate-externals / dependency findings are the shopping list. For a golden that can't mount modern
+      media, the data-link CD is the universal delivery path (see legacy-file-delivery).
+
+  # ═══════════════════════════════════════════════════════════════════ file delivery to a legacy OS
+  - id: legacy-file-delivery
+    name: Legacy OS file delivery → data-link CD
+    aliases: [no usb, no share, cant copy files, win98 transfer, mac os 9 files, iso, cd]
+    when_to_use: you need to get files INTO an old guest that has no working share/USB/network file path
+    problem: >
+      A period OS (Win9x, classic Mac, early Linux) can't mount a modern SMB/USB, so you can't get the
+      artwork files, an installer, or a helper into it.
+    tools: [datalink_build, datalink_attach, datalink_list, push_upload_to_guest]
+    steps:
+      - {order: 1, action: assemble, detail: "put the files in the project's data-link folder (`datalink_list` to check)"}
+      - {order: 2, action: build, detail: "`datalink_build` an ISO of that folder"}
+      - {order: 3, action: attach, detail: "`datalink_attach` the ISO as a CD to the instance; the guest reads it as a read-only disc every OS understands"}
+    caveats:
+      - {risk: "read-only: for guest→host use datalink_pull / a save-point, not the CD"}
+    guidance: >
+      The CD is the lowest-common-denominator transport — every legacy OS mounts an ISO 9660 disc with no
+      drivers. Use it whenever a share won't attach. Pair with supply-the-missing-runtime to deliver installers.
+
+  # ══════════════════════════════════════════════════════════════════════════ per-OS GUI automation
+  - id: drive-the-gui-per-os
+    name: Drive the GUI → per-OS input path
+    aliases: [click, keyboard, cant click, mouse not tracking, applescript, mac os 9 input, send keys]
+    when_to_use: you must operate the work's GUI and the standard input tools don't behave the same on this OS
+    problem: >
+      Launching isn't enough — the work needs clicks/keys, but input support varies sharply by golden
+      (classic Mac / PPC has NO send-keys/click; the emulated mouse may not track).
+    tools: [instance_capabilities, guest_send_keys, guest_click, guest_list_windows, guest_run]
+    steps:
+      - {order: 1, action: probe, detail: "`instance_capabilities` FIRST — it reports which input methods actually work on THIS golden"}
+      - {order: 2, action: choose, detail: "Windows XP/2000/7/8.1: `guest_send_keys`/`guest_click` work; Mac OS 9 / Tiger PPC: NO send-keys/click — script the GUI with AppleScript via `guest_run osascript`; Win10/11: guest agent is single-lane, don't fire many calls at once"}
+      - {order: 3, action: act, detail: "drive the entry point's UI with the chosen path; prefer scripted actions over pixel clicks where the mouse doesn't track"}
+    caveats:
+      - {risk: "trust instance_capabilities over any per-OS assumption — it reflects the actual golden"}
+      - {risk: "Win10/11 in-guest agent serializes calls; a long guest_run blocks others"}
+    guidance: >
+      Always probe capabilities before driving input. On classic Mac/PPC, AppleScript through guest_run is
+      the reliable path since direct key/click injection isn't available. Scripted GUI actions beat pixel
+      clicks on any guest whose emulated cursor doesn't track absolutely.
+
+  # ═══════════════════════════════════════════════════════════════════════════════ freeze the result
+  - id: freeze-known-good
+    name: Freeze a known-good state → snapshot + record
+    aliases: [snapshot, savepoint, record revival, close the loop, done, save state]
+    when_to_use: the work runs (or you reached a meaningful checkpoint) and you must make the state durable
+    problem: >
+      A revival that isn't captured is lost on the next boot/revert. The outcome must be recorded so it
+      feeds the exhibition stage.
+    tools: [verify_running, create_snapshot, savepoint_create, record_revival]
+    steps:
+      - {order: 1, action: verify, detail: "`verify_running` — guest alive, expected process up, network reached vs the report's predicted endpoints; judge from its signals whether it's really revived"}
+      - {order: 2, action: snapshot, detail: "`create_snapshot` (VM state) and/or `savepoint_create` (git save-point of the workspace)"}
+      - {order: 3, action: record, detail: "`record_revival` with revived true/false + notes + the snapshot id — durable, feeds exhibition"}
+    caveats:
+      - {risk: "record the outcome even when NOT revived — a documented failure + its blocker is a real result"}
+    guidance: >
+      Close every revival session with a snapshot and a record_revival, revived or not. verify_running only
+      EXTRACTS signals — you make the judgement. The recorded outcome + snapshot is what the exhibition stage
+      picks up, so notes should name what a human must still check.
+
+  # ═══════════════════════════════════════════════════════════════════ Layer-1 guest auto-heal
+  - id: build-guest-autoheal
+    name: Build the Layer-1 guest auto-heal watchdog
+    aliases: [self-heal, watchdog, autoheal, process check, guest monitoring, set-and-forget, unattended, keep it running]
+    when_to_use: the work RUNS but must survive unattended for months — build the self-healing so internal faults recover automatically and only unrecoverable ones escalate to a revert
+    problem: >
+      A set-and-forget exhibition VM must relaunch its own died processes and stay healthy with no human
+      on site. Without a Layer-1 watchdog, every crash of the artwork app (or a helper it needs — a shim,
+      a serial forwarder) is a call-out; and a coarse "revert the whole VM on any hiccup" throws away the
+      warmed state for faults a simple relaunch would fix.
+    tools: [verify_running, guest_process_list, guest_run, guest_python, datalink_build, create_snapshot, record_revival]
+    steps:
+      - {order: 1, action: define-healthy, detail: "enumerate the guest's INTERNAL processes (the artwork app + its in-guest helpers) and the EXTERNAL deps it reaches (live feeds, a host serial/Arduino, backends). Internal = things the guest owns; external = Layer 2/3 host services. This list IS the definition of 'healthy' — rvmc's job to author it."}
+      - {order: 2, action: write-policy, detail: "author a config-driven watchdog policy (JSON): per component {layer: internal|external, check: process/http/file_age/cmd, start: relaunch-cmd, grace, max_restarts}. INTERNAL → auto-relaunch on failure; EXTERNAL → detect + reflect ONLY (never relaunch from inside the frozen guest). This POLICY is OS-agnostic and portable — the shared contract every implementation reads."}
+      - {order: 3, action: implement-native, detail: "implement the watchdog that CONSUMES the policy in the GUEST'S NATIVE TOOL — do NOT assume Python is in the guest. Windows: AutoIt (the exhibition norm; cf. evmc guest-scripts/windows-xp/heartbeat.au3 + process-watchdog.au3) or PowerShell / Python if the researcher prefers and it's installed. macOS / Linux: Python or a shell script. Same mechanics (internal relaunch / external detect-only / heartbeat-gated), native language per OS."}
+      - {order: 4, action: deliver, detail: "put the watchdog + its policy (+ the helpers it supervises) into the guest via `datalink_build` (legacy-file-delivery); start it at login/boot. It beats evmc's /api/v1/heartbeat while healthy and STOPS beating when a required internal component is unrecoverable → evmc reverts (the coarse outer net)."}
+      - {order: 5, action: prove, detail: "PROVE the self-heal: `guest_run` kill each internal process, then `guest_process_list`/`verify_running` to confirm the watchdog relaunched it; confirm an EXTERNAL outage does NOT trigger a relaunch or a revert. rvmc must prove it runs, not assume it."}
+      - {order: 6, action: handoff-only, detail: "once it self-heals, the watchdog is part of the Layer-1 conservation object. Do NOT bake the image or stamp the snapshot here — the HANDOFF bakes it in and stamps the live `ready` snapshot after the baked image proves it runs on the target."}
+    caveats:
+      - {risk: "NEVER relaunch a Layer 2/3 (external) component from inside the guest — the guest is frozen and inviolable; external failures are serviced host-side"}
+      - {risk: "cap restarts (flap guard) then ESCALATE to a revert (stop beating) — an internal component that won't come back must hand off to evmc, not loop forever"}
+      - {risk: "the ready snapshot is stamped at HANDOFF (live mem+disk), NOT in rvmc and NOT baked into the bundle — see the freeze-known-good technique + the pipeline doc"}
+      - {risk: "DON'T assume Python is in the guest — a Windows exhibition guest self-heals in AutoIt (the norm), not Python; pick the guest's native tool per OS"}
+    guidance: >
+      The self-healing BOUNDARY is the whole point (iPRES 2026): errors INSIDE the encapsulated environment
+      recover automatically; failures OUTSIDE it are isolated to replaceable host services and never touch
+      the conservation object. So the watchdog auto-relaunches the guest's own processes, and only DETECTS
+      external faults (a stale feed, a dead host endpoint) — which are a Layer-2/3 service call, not a reason
+      to revert Layer 1. What generalizes is the MECHANICS + the OS-agnostic POLICY SCHEMA (what "healthy"
+      means, as data) — NOT the language: implement in the guest's native tool (Windows → AutoIt, the
+      exhibition norm, or PowerShell/Python; macOS/Linux → Python/shell). Reference impls: the macOS/Linux
+      Python one ships in a conservation plugin's self_heal/ (stdlib, internal/external-aware, heartbeat-gated);
+      the Windows/AutoIt templates are evmc guest-scripts/windows-xp/heartbeat.au3 + process-watchdog.au3, and a
+      full per-artwork AutoIt watchdog ships in the artwork's own plugin (WinXP Flash
+      projector: internal relaunch + external backend detect-only + heartbeat-gated, focuses by owning process).
+      rvmc BUILDS this and PROVES it; it does not bake the image or stamp the ready snapshot.
+
+_fallback:
+  id: _fallback
+  name: No named technique fits — generic revival
+  when_to_use: none of the catalogued techniques match the problem in front of you
+  problem: an unrecognised revival obstacle
+  tools: [autopsy_report, capture_summary, verify_running, record_revival]
+  steps:
+    - {order: 1, action: characterise, detail: "gather what you can: autopsy_report, a capture, instance_capabilities, the exact error"}
+    - {order: 2, action: attempt, detail: "try the closest partial match from the library, adapting per what you observe"}
+    - {order: 3, action: flag, detail: "if it doesn't resolve, record_revival with revived=false + a precise description of the blocker for human review"}
+  guidance: >
+    No catalogued technique fit. Proceed generically, try the nearest partial match, and DO NOT force a
+    confident fix — record the blocker precisely and flag for human review. A well-described dead end is a
+    useful result and often becomes the next technique.

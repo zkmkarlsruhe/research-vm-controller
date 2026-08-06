@@ -1,0 +1,60 @@
+# research-vm-controller (rvmc) — test-only CI (the controller deploys via vmctl-deploy/deploy.sh
+# on the box, not from an image). Two independent jobs: the Python backend (pulls its shared
+# vmctl-core sibling via the job token — rvmc must be on vmctl-core's CI job-token allowlist) and
+# the web SPA (Biome + tsc + vite).
+stages:
+  - check
+
+python:
+  stage: check
+  image: $CI_REGISTRY/dockerhub-cache/library/python:3.14
+  before_script:
+    - pip install --no-cache-dir --quiet poetry==2.4.1
+    # rvmc's pyproject has a sibling path-dep on ../vmctl-core — clone it next to the checkout.
+    - git clone -q "https://gitlab-ci-token:${CI_JOB_TOKEN}@git.zkm.de/MuTech/conservation/vmctl/vmctl-core.git" "$CI_PROJECT_DIR/../vmctl-core"
+  script:
+    - poetry check --lock          # dependency-solve gate: a stale lock fails here
+    - poetry install --no-interaction
+    - poetry run ruff check .
+    - poetry run ruff format --check .
+    - poetry run mypy rvmc scripts
+    # plugins are standalone entry files in hyphenated dirs (not importable packages), so every
+    # plugin.py maps to module "plugin" and a single mypy call collides ("Duplicate module").
+    # Check each on its own — equivalent coverage, no collision. Plugins now live in their own
+    # external repos (feat/external-plugins), so the core tree may ship none: guard the unmatched
+    # glob (it stays literal) with an existence check so an empty plugins/ isn't a hard error.
+    - for p in plugins/*/plugin.py; do [ -e "$p" ] || continue; echo "mypy $p"; poetry run mypy "$p"; done
+    - poetry run pytest
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+
+web:
+  stage: check
+  image: $CI_REGISTRY/dockerhub-cache/library/node:26
+  script:
+    - cd web
+    - npm ci
+    - npm run check       # biome ci — lint + format gate (TS 7 native; eslint/prettier retired)
+    - npm run typecheck   # tsc — the type gate
+    - npm run build       # vite production build
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+
+# On main (after prior stages pass): tell the vmctl superproject to bump its pointer
+# to this commit, so the superproject auto-tracks this repo's main. Uses the built-in
+# .post stage (runs last, only on prior-stage success). Needs SUPERPROJECT_TRIGGER_TOKEN.
+update-superproject:
+  stage: .post
+  image: curlimages/curl:latest
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  script:
+    - >
+      curl --fail --silent --show-error --request POST
+      --form "token=${SUPERPROJECT_TRIGGER_TOKEN}"
+      --form "ref=main"
+      --form "variables[SUBMODULE]=research-vm-controller"
+      --form "variables[SHA]=${CI_COMMIT_SHA}"
+      "https://git.zkm.de/api/v4/projects/1357/trigger/pipeline"
