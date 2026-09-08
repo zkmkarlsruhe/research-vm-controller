@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
 import threading
 import time
 import uuid
@@ -47,6 +48,10 @@ def _host_of(url: str) -> str:
 #: Bring-your-own-AI — how long a group's ``litellm_key`` attribute is cached before re-reading it
 #: from Authentik (keys rotate rarely; a short TTL keeps a rotation from lingering).
 _AI_KEY_TTL_S = 300
+
+# The RFC3339 stamp `docker logs --timestamps` puts at the head of every line. Used to sort
+# docker's two separate streams back into one chronological log.
+_TS_PREFIX = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}")
 
 
 class CapabilityUnsupported(RuntimeError):
@@ -264,7 +269,7 @@ class ResearchController:
         self.wbc = WbcProxy(self.config)
         # Net-isolation: publish + reach each project's proxy on ITS OWN gateway.
         if getattr(self.config, "per_project_net", False):
-            self.wbc.gateway_for = lambda pid: self.libvirt_nets.project_net(pid).gateway
+            self.wbc.gateway_for = self._project_gateway
         from .bugreport import BugReportStore
 
         self.bugs = BugReportStore(Path(self.config.state_dir) / "bugs")
@@ -2510,6 +2515,37 @@ print(json.dumps({"ok":ret==0,"ret":int(ret),"width":%d,"height":%d}))
             ),  # research/71: eyes/ears/eval availability per guest
         }
 
+    def _project_gateway(self, pid: str) -> str:
+        """The gateway this project's guests can ACTUALLY reach.
+
+        Derived from where the guests are, not from what the config would like. A domain defined
+        before per-project nets were turned on still names the shared `network`, and deriving its
+        gateway from the project-net index instead produced an address on a bridge the guest is not
+        attached to — and, when that net had never been created, one that does not exist at all, so
+        the proxy container could not even bind and the artwork lost its whole backend chain.
+
+        Falls back to the project-net gateway when the project has no defined instance yet, which
+        is the right answer for the next guest it starts.
+        """
+        shared = str(getattr(self.config, "network", "default"))
+        for inst in self.registry.list_instances(pid):
+            net = self._domain_network(inst)
+            if net and net == shared:
+                return self.wbc.guest_gateway
+        return self.libvirt_nets.project_net(pid).gateway
+
+    @staticmethod
+    def _domain_network(inst) -> str:
+        """The libvirt network the instance's first NIC joins, read off its rendered XML."""
+        import xml.etree.ElementTree as _ET
+
+        try:
+            root = _ET.parse(inst.xml_path).getroot()
+        except Exception:
+            return ""
+        src = root.find("./devices/interface/source")
+        return src.get("network", "") if src is not None else ""
+
     def list_instances(self, project_id: str | None = None) -> list[dict]:
         return [self.instance_view(i) for i in self.registry.list_instances(project_id)]
 
@@ -2543,12 +2579,11 @@ print(json.dumps({"ok":ret==0,"ret":int(ret),"width":%d,"height":%d}))
     ) -> VMInstance:
         """Set/clear the friendly display name. The hash id stays the stable internal
         id; an empty/whitespace name clears it (falls back to the id in the UI).
-        Persists via the registry (registry.save())."""
-        inst = self.registry.get_instance(instance_id)
-        cleaned = (name or "").strip() or None
-        inst.name = cleaned
-        self.registry.save()
-        self._audit(by, "rename_instance", instance_id, name=cleaned)
+
+        Goes through registry.set_instance_name(): get_instance() returns a deep
+        copy, so assigning to it and calling registry.save() persisted nothing."""
+        inst = self.registry.set_instance_name(instance_id, name)
+        self._audit(by, "rename_instance", instance_id, name=inst.name)
         return inst
 
     # --- settings ---------------------------------------------------------
@@ -3819,7 +3854,17 @@ print(json.dumps({"ok":ret==0,"ret":int(ret),"width":%d,"height":%d}))
         import shlex
         import subprocess
 
-        cmd = [*shlex.split(self.config.docker_cmd), "logs", "--tail", str(lines), container]
+        # --timestamps: most containers log without a clock of their own (the wbc proxy prints
+        # bare "[PROXY] GET ..."), so docker's receive time is the only timestamp there is, and a
+        # log viewer without one is unreadable. It also gives us a sort key — see below.
+        cmd = [
+            *shlex.split(self.config.docker_cmd),
+            "logs",
+            "--timestamps",
+            "--tail",
+            str(lines),
+            container,
+        ]
         try:
             r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
         except Exception as e:
@@ -3829,9 +3874,13 @@ print(json.dumps({"ok":ret==0,"ret":int(ret),"width":%d,"height":%d}))
             if "No such container" in err or "no such container" in err:
                 return f"(container {container} not running)"
             return f"(docker logs {container}: {err or 'error'})"
-        # docker interleaves stdout+stderr; both carry useful log lines.
-        out = (r.stdout or "") + (r.stderr or "")
-        return out.rstrip("\n") or f"(container {container}: no output)"
+        # docker returns stdout and stderr as two SEPARATE streams. Concatenating them put every
+        # stderr line after every stdout line, which silently reordered the log — an error and the
+        # request that caused it ended up in different halves of the view. Merge and sort by the
+        # timestamp prefix instead; lines without one keep their relative position at the end.
+        merged = [ln for ln in ((r.stdout or "") + (r.stderr or "")).splitlines() if ln]
+        merged.sort(key=lambda ln: ln.split(" ", 1)[0] if _TS_PREFIX.match(ln) else "\uffff")
+        return "\n".join(merged) or f"(container {container}: no output)"
 
     def _project_containers(self, project_id: str) -> list[str]:
         """The per-project container names whose logs we surface (code-server +, if the

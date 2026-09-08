@@ -51,6 +51,7 @@ For the multi-tenant **server** deployment (Traefik + Authentik forward-auth RBA
 ## Docs
 
 - [`PLAN.md`](PLAN.md) — design & build plan (domain model, flows, milestones)
+- [`research/`](research/) — deep-dive notes: snapshots, noVNC, guest I/O, network monitor, web-IDE/AI/MCP
 - [`docs/diagrams/`](docs/diagrams/) — architecture diagrams (three audience altitudes) + generators
 - **KB context** (why / funding / infra-source / people): Outline card `b212f7a8-217c-4b82-aeba-ef9aa19c0b85`
 
@@ -61,3 +62,22 @@ holds *how it's built*. They cross-link — keep it that way, don't duplicate.
 
 MIT — see [`LICENSE`](LICENSE). © 2026 Marc Schütze @ ZKM | Center for Art and Media Karlsruhe.
 A **ZKM Open-Source project**, part of the vmctl family, led by Marc Schütze as head researcher.
+
+## How this software was written: AI vibe-coded, on purpose
+
+**This codebase was written by AI agents, directed by one conservator at ZKM.** Not assisted, not
+autocompleted — the code, the tests and most of the documentation were produced by agents working
+from prompts and reviewed by a human.
+
+**Why.** Media-art conservation has an enormous surface and a tiny workforce: every work is a
+different decade, a different runtime, a different undocumented format. Covering that by hand, at
+the pace works are decaying, is not something a one-person team does. The honest comparison is not
+"AI-written tool vs. hand-written tool" — it is "this tool vs. no tool", while the disks keep
+failing.
+
+**What we do about the risk.** Facts are extracted deterministically and carry their evidence;
+coverage is reported honestly, including where a walk only got halfway; tests run on synthetic
+bytes rather than lucky fixtures; formats we reverse-engineer are written down so a finding can be
+re-derived by someone who does not trust us. Generated code still carries generated blind spots —
+so anything these tools assert about an artwork is a starting point for a conservator, never a
+verdict.

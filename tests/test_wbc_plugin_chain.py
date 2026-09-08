@@ -105,3 +105,30 @@ def test_gateway_not_needed_without_plugin_or_archiving(tmp_path):
     wbc.is_enabled = lambda pid: False  # type: ignore[method-assign]
     assert wbc._has_plugin_backends("proj-x") is False
     assert wbc.gateway_needed("proj-x") is False
+
+
+def test_set_config_rerenders_for_a_plugin_only_project(tmp_path):
+    """Same decoupling on the WRITE path: `set_config` used to gate the re-render on
+    `cfg["enabled"]`, so a plugin-only artwork's config.yaml stayed frozen at its first render
+    and a throttle change silently did nothing."""
+    rendered = {}
+
+    class _W(WbcProxy):
+        def __init__(self):
+            pass
+
+        def get_config(self, pid):
+            return {"enabled": False, "speed": "56k", "target_date": "20010911"}
+
+        def _put_config(self, pid, cfg):
+            rendered["cfg"] = cfg
+
+        def _render_config(self, pid, cfg):
+            rendered["rendered"] = cfg["speed"]
+
+        def _reload_proxy(self, pid):
+            rendered["reloaded"] = True
+
+    out = _W().set_config("p", speed="none")
+    assert out["speed"] == "none"
+    assert rendered["rendered"] == "none" and rendered["reloaded"] is True

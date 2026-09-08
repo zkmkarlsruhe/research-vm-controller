@@ -27,6 +27,7 @@ from fastapi.responses import Response as RawResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, field_validator
 from starlette.concurrency import run_in_threadpool
+from starlette.routing import Mount
 from vmctl_core.guestos import Capability
 from vmctl_core.plugins import PluginRegistry, PluginRequest, load_plugins
 
@@ -47,6 +48,9 @@ plugins = PluginRegistry()
 project_plugins: dict[str, PluginRegistry] = {}
 _MCP_SERVERS: list = []  # FastMCP instances mounted below; their session managers
 # are started in the app lifespan (required for streamable HTTP)
+_MCP_MOUNTED: set[str] = set()  # pids (and "" for the global endpoint) already mounted
+_MCP_TASKS: list = []  # one task per mounted server, running its session manager
+_MCP_LOOP = None  # the app's event loop, so a sync request handler can start a manager on it
 
 
 def reload_plugins() -> list[dict]:
@@ -550,15 +554,18 @@ async def lifespan(app: FastAPI):
     role_task = None
     if config.owui_role_sync_interval and config.owui_url:
         role_task = asyncio.create_task(_owui_role_sync_loop())
-    from contextlib import AsyncExitStack
-
-    async with AsyncExitStack() as stack:
-        for _srv in _MCP_SERVERS:
-            try:
-                await stack.enter_async_context(_srv.session_manager.run())
-            except Exception as e:
-                logger.warning("MCP session manager start failed: %s", e)
-        yield
+    # Every mounted MCP server's session manager runs as its own task, startup-mounted and
+    # runtime-mounted alike (a project created while the app runs mounts its endpoint then —
+    # see _ensure_mcp_mount). One mechanism, so a runtime mount is not a second code path.
+    global _MCP_LOOP
+    _MCP_LOOP = asyncio.get_running_loop()
+    for _srv in _MCP_SERVERS:
+        await _start_mcp_session_manager(_srv)
+    yield
+    _MCP_LOOP = None
+    for _t in _MCP_TASKS:
+        _t.cancel()
+    _MCP_TASKS.clear()
     if role_task:
         role_task.cancel()
     ctl.webstore.stop()
@@ -3661,11 +3668,76 @@ class _McpGate:
         await self.app(scope, receive, send)
 
 
+async def _start_mcp_session_manager(srv) -> None:
+    """Run one server's session manager as a task, and wait until it is actually up.
+
+    Streamable HTTP requires the manager to be running before the endpoint can serve, and it
+    is an async context manager, so it owns a task for as long as the mount exists. The task
+    is cancelled at shutdown (see the lifespan).
+    """
+    ready: asyncio.Event = asyncio.Event()
+
+    async def _run() -> None:
+        try:
+            async with srv.session_manager.run():
+                ready.set()
+                await asyncio.Event().wait()  # until cancelled at shutdown
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning("MCP session manager start failed: %s", e)
+        finally:
+            ready.set()  # never leave a caller waiting on a manager that died
+
+    _MCP_TASKS.append(asyncio.create_task(_run()))
+    await ready.wait()
+
+
 def _mount_mcp(path: str, pid: str | None) -> None:
+    """Mount an MCP endpoint at import time (session managers start in the lifespan)."""
     srv = _build_mcp(pid)
     sub = srv.streamable_http_app()  # creates srv.session_manager
     _MCP_SERVERS.append(srv)
+    _MCP_MOUNTED.add(pid or "")
     app.mount(path, _McpGate(sub, config.mcp_token, pid))
+
+
+def _ensure_mcp_mount(pid: str) -> None:
+    """Mount /mcp/<pid> for a project created while the app is already running.
+
+    The per-project endpoints used to be built once, from the project list at import. A
+    project created afterwards got an OWUI tool-server connection pointing at an endpoint
+    that did not exist: /mcp/<pid> answered 404 and that project's chat silently had no
+    tools until the next restart.
+
+    Called from the provisioner (every in-process create routes through it). Best-effort and
+    idempotent: a failure here leaves the project fully provisioned otherwise, and the next
+    restart mounts it the ordinary way.
+    """
+    if pid in _MCP_MOUNTED or _MCP_LOOP is None:
+        return
+    try:
+        srv = _build_mcp(pid)
+        sub = srv.streamable_http_app()
+        # The manager has to be running BEFORE the route is reachable, and this runs in
+        # FastAPI's threadpool (sync handler), so hand the coroutine to the app's loop.
+        asyncio.run_coroutine_threadsafe(_start_mcp_session_manager(srv), _MCP_LOOP).result(
+            timeout=10
+        )
+        route = Mount(f"/mcp/{pid}", app=_McpGate(sub, config.mcp_token, pid))
+        # Insert BEFORE the global /mcp mount: Starlette matches routes in order and
+        # Mount("/mcp") also matches /mcp/<pid>/…, so appending would be shadowed by it.
+        routes = app.router.routes
+        at = next(
+            (i for i, r in enumerate(routes) if isinstance(r, Mount) and r.path == "/mcp"),
+            len(routes),
+        )
+        routes.insert(at, route)
+        _MCP_SERVERS.append(srv)
+        _MCP_MOUNTED.add(pid)
+        logger.info("MCP mounted /mcp/%s for a project created at runtime", pid)
+    except Exception as e:
+        logger.warning("runtime MCP mount for %s failed: %s", pid, e)
 
 
 try:
@@ -3675,6 +3747,9 @@ try:
     for _p in _projects:
         _mount_mcp(f"/mcp/{_p.id}", _p.id)
     _mount_mcp("/mcp", None)  # global operator endpoint (all projects)
+    # Projects created later mount themselves through this hook — the provisioner is the one
+    # place every in-process create (REST, MCP tool, admin reconcile) passes through.
+    ctl.provisioner.on_project_created = _ensure_mcp_mount
     logger.info("MCP mounted: /mcp + %d per-project endpoints", len(_projects))
 except Exception as e:
     logger.warning("MCP mount failed (%s); REST/OpenAPI still available", e)

@@ -537,9 +537,13 @@ class WbcProxy:
         if follow_redirects is not None:
             cfg["follow_redirects"] = bool(follow_redirects)
         self._put_config(pid, cfg)
-        if cfg.get("enabled"):
-            self._render_config(pid, cfg)
-            self._reload_proxy(pid)
+        # Re-render unconditionally: a PLUGIN-ONLY artwork (gateway for its own backend, archiving
+        # off) still runs the proxy, so gating on `enabled` left its config.yaml frozen at the
+        # values it was first rendered with — a speed change silently did nothing. Rendering is a
+        # file write and the reload degrades to a no-op when nothing is listening, so this is safe
+        # for a stopped stack too (the proxy reads config.yaml on next start regardless).
+        self._render_config(pid, cfg)
+        self._reload_proxy(pid)
         return cfg
 
     # --- per-project root: the drive's work/archive/ (research/68) --------
@@ -594,9 +598,13 @@ class WbcProxy:
             return cfg
         cfg["cert_profile"] = profile
         self._put_config(pid, cfg)
-        if cfg.get("enabled"):
-            self._render_config(pid, cfg)
-            self._reload_proxy(pid)
+        # Re-render unconditionally: a PLUGIN-ONLY artwork (gateway for its own backend, archiving
+        # off) still runs the proxy, so gating on `enabled` left its config.yaml frozen at the
+        # values it was first rendered with — a speed change silently did nothing. Rendering is a
+        # file write and the reload degrades to a no-op when nothing is listening, so this is safe
+        # for a stopped stack too (the proxy reads config.yaml on next start regardless).
+        self._render_config(pid, cfg)
+        self._reload_proxy(pid)
         return cfg
 
     def list_warcs(self, pid: str) -> list[dict]:
@@ -851,16 +859,26 @@ class WbcProxy:
         """Signal the proxy to live-reload its config (README "Live Config Reload":
         PUBLISH wayback:config_reload reload). Done via redis if available, else a
         no-op — the rendered config.yaml is read on next restart regardless."""
-        try:  # redis is an optional convenience dep; degrade silently if absent
-            import redis  # type: ignore
-
-            # Redis runs in its OWN container (wbc-redis-project_<pid>), NOT the proxy
-            # host — publishing to the proxy addr hits a host with no redis and the
-            # reload signal is silently lost. Same host spider_status reads from.
-            r = redis.Redis(host=f"wbc-redis-project_{pid}", port=6379, socket_timeout=3)
-            r.publish("wayback:config_reload", "reload")
-        except Exception:
-            pass
+        # `wbc-redis-project_<pid>` is a DOCKER-NETWORK name: it resolves inside the compose
+        # network and nowhere else, so connecting to it from the controller (which runs on the
+        # host, not in that network) always failed and the reload was a silent no-op — a config
+        # change looked applied and changed nothing on the wire until the container restarted.
+        # Publish through the container instead, which works from the host by construction.
+        with contextlib.suppress(Exception):
+            subprocess.run(
+                [
+                    *self.docker,
+                    "exec",
+                    f"wbc-redis-project_{pid}",
+                    "redis-cli",
+                    "publish",
+                    "wayback:config_reload",
+                    "reload",
+                ],
+                capture_output=True,
+                timeout=10,
+                check=False,
+            )
 
     # --- crawler / pre-spider (question 4) --------------------------------
     def spider(self, pid: str, url: str, depth: int = 1, *, recrawl: bool = False) -> dict:

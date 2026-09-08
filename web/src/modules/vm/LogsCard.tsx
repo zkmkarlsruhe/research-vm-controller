@@ -7,7 +7,14 @@
 // selector + tail size + refresh + a basic text filter. Self-contained new
 // component (kept out of VmDetail's big file so the merge stays clean) — drop a
 // single <LogsCard iid={iid} /> into the instance view to mount it.
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  Fragment,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   Badge,
   Button,
@@ -227,47 +234,90 @@ export function LogsCard({
         ) : isGuest ? (
           <GuestEventTable data={guest.data} filter={filter} />
         ) : (
-          <HostLogView data={host.data} filter={filter} source={source} />
+          <HostLogView
+            data={host.data}
+            filter={filter}
+            source={source}
+            live={live}
+          />
         )}
       </div>
     </Card>
   );
 }
 
-// host logs: one monospace block per file/container, with the substring filter
-// applied per-line so a noisy qemu/redis log narrows to the lines that matter.
-// These are chronological (newest at the BOTTOM), so we auto-tail: on a
-// view-change (source/tail/filter) we pin to the bottom, and on a Live refresh we
-// only follow to the bottom if the user is already pinned there — so scrolling up
-// to read older lines isn't yanked back down.
+// host logs. One log source can return SEVERAL blocks (the `containers` source returns the whole
+// project stack: code-server, the wbc proxy, redis), and stacking them in one scroller made the
+// interesting one unreadable — the proxy's request lines were buried between redis boot spam and a
+// not-running marker. So blocks become SUB-VIEWS: pick one, see only that one.
+//
+// Lines are split into a timestamp column and a message column. Most containers log without a clock
+// of their own, so the host reader asks docker for `--timestamps` and we render the time here,
+// aligned in its own column, with the full date on hover.
+const TS_LINE =
+  /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\s?(.*)$/s;
+
+// `id` is the line's position in the tail. Rows are rebuilt wholesale on every poll, so this is
+// purely a stable React key — deriving it here rather than using the render index keeps biome's
+// noArrayIndexKey happy without pretending log lines have a real identity.
+type Row = { id: string; date: string; time: string; text: string };
+
+function parseLines(text: string): Row[] {
+  return text.split("\n").map((ln, i) => {
+    const m = TS_LINE.exec(ln);
+    return m
+      ? { id: String(i), date: m[1], time: m[2], text: m[3] }
+      : { id: String(i), date: "", time: "", text: ln };
+  });
+}
+
+// A block that is only a marker ("(container … not running)") or empty is a poor default to land
+// on, and redis is never what you opened the log viewer for — so prefer a block with real content.
+function preferredBlock(blocks: { name: string; text: string }[]): string {
+  const real = blocks.filter(
+    (b) => !/^\(/.test(b.text.trim()) && !/redis/i.test(b.name),
+  );
+  const pick = (real.length ? real : blocks).reduce(
+    (best, b) => (b.text.length > best.text.length ? b : best),
+    (real.length ? real : blocks)[0],
+  );
+  return pick?.name ?? "";
+}
+
 function HostLogView({
   data,
   filter,
   source,
+  live,
 }: {
   data?: HostLogs;
   filter: string;
   source: string;
+  live: boolean;
 }) {
   const f = filter.trim().toLowerCase();
   const viewport = useRef<HTMLDivElement>(null);
-  const blocks = useMemo(() => {
-    if (!data) return [];
-    return data.logs.map((b) => {
-      const text = f
-        ? b.text
-            .split("\n")
-            .filter((ln) => ln.toLowerCase().includes(f))
-            .join("\n")
-        : b.text;
-      return { name: b.name, text };
-    });
-  }, [data, f]);
+  const [block, setBlock] = useState<string>("");
+
+  const names = useMemo(() => (data?.logs ?? []).map((b) => b.name), [data]);
+
+  // Reset the sub-view when the source changes, and keep it valid if the set of blocks changes
+  // under a live refresh (a container can appear or disappear between polls).
+  useEffect(() => {
+    if (!data) return;
+    if (!names.includes(block)) setBlock(preferredBlock(data.logs));
+  }, [data, names, block]);
+
+  const rows = useMemo(() => {
+    const b = data?.logs.find((x) => x.name === block);
+    if (!b) return [];
+    const parsed = parseLines(b.text);
+    return f ? parsed.filter((r) => r.text.toLowerCase().includes(f)) : parsed;
+  }, [data, block, f]);
 
   const atBottom = () => {
     const el = viewport.current;
     if (!el) return true;
-    // within a small slop of the bottom counts as "pinned"
     return el.scrollHeight - el.scrollTop - el.clientHeight < 40;
   };
   const toBottom = () => {
@@ -275,42 +325,109 @@ function HostLogView({
     if (el) el.scrollTop = el.scrollHeight;
   };
 
-  // View-change (source / tail size / filter): always re-pin to the newest line.
-  // useLayoutEffect so we jump before paint and avoid a visible flash at the top.
+  // View change (source / sub-view / filter): always re-pin to the newest line, before paint.
   useLayoutEffect(() => {
     toBottom();
-  }, [source, filter, data ? data.source : ""]);
+  }, [source, block, filter]);
 
-  // Snapshot whether we were pinned BEFORE the new data lands, then follow only
-  // if we were. Read at render time so we capture the pre-update scroll position.
+  // Follow new lines only while the reader is already at the bottom. Scrolling up to read
+  // something is what makes a live tail infuriating, so scrolling up PAUSES the follow and we
+  // count what arrived meanwhile instead of yanking the viewport.
   const wasPinned = useRef(true);
   wasPinned.current = atBottom();
+  const seen = useRef(0);
+  const [behind, setBehind] = useState(0);
   useEffect(() => {
-    if (wasPinned.current) toBottom();
-  }, [blocks]);
+    if (wasPinned.current) {
+      toBottom();
+      setBehind(0);
+    } else {
+      setBehind((n) => n + Math.max(0, rows.length - seen.current));
+    }
+    seen.current = rows.length;
+  }, [rows]);
 
   if (!data) return null;
+  const paused = live && behind > 0;
+
   return (
-    <ScrollArea h={420} viewportRef={viewport}>
-      {blocks.map((b) => (
-        <div key={b.name} style={{ marginBottom: 12 }}>
-          <Text size="xs" c="dimmed" mb={2} style={{ fontFamily: "monospace" }}>
-            {b.name}
-          </Text>
-          <pre
-            style={{
-              margin: 0,
-              fontSize: 11,
-              lineHeight: 1.35,
-              whiteSpace: "pre-wrap",
-              wordBreak: "break-all",
+    <>
+      {names.length > 1 && (
+        <SegmentedControl
+          size="xs"
+          fullWidth
+          mb="xs"
+          value={block}
+          onChange={setBlock}
+          data={names.map((n) => ({
+            // container names carry the project suffix on every entry — drop it, the card
+            // header already says which project this is.
+            label: n.replace(/-?project_.*$/, "") || n,
+            value: n,
+          }))}
+        />
+      )}
+
+      <Group justify="space-between" mb={4}>
+        <Text size="xs" c="dimmed" style={{ fontFamily: "monospace" }}>
+          {block} — {rows.length} line{rows.length === 1 ? "" : "s"}
+          {f ? " (filtered)" : ""}
+        </Text>
+        {paused && (
+          <Button
+            size="compact-xs"
+            variant="light"
+            color="yellow"
+            onClick={() => {
+              toBottom();
+              setBehind(0);
             }}
           >
-            {b.text || "(no matching lines)"}
-          </pre>
+            paused — {behind} new ↓
+          </Button>
+        )}
+      </Group>
+
+      <ScrollArea h={420} viewportRef={viewport}>
+        <div
+          style={{
+            display: "grid",
+            gridTemplateColumns: "max-content 1fr",
+            columnGap: 10,
+            fontSize: 11,
+            lineHeight: 1.45,
+            fontFamily: "monospace",
+          }}
+        >
+          {rows.map((r) => (
+            <Fragment key={r.id}>
+              <div
+                title={r.date ? `${r.date} ${r.time}` : undefined}
+                style={{
+                  color: "var(--mantine-color-dimmed)",
+                  whiteSpace: "nowrap",
+                }}
+              >
+                {r.time}
+              </div>
+              <div style={{ whiteSpace: "pre-wrap", wordBreak: "break-all" }}>
+                {r.text}
+              </div>
+            </Fragment>
+          ))}
+          {rows.length === 0 && (
+            <div
+              style={{
+                gridColumn: "1 / -1",
+                color: "var(--mantine-color-dimmed)",
+              }}
+            >
+              (no matching lines)
+            </div>
+          )}
         </div>
-      ))}
-    </ScrollArea>
+      </ScrollArea>
+    </>
   );
 }
 

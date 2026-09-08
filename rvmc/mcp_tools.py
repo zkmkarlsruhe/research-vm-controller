@@ -19,12 +19,34 @@ from . import capabilities
 
 def build_mcp(ctl, pid: str | None = None):
     from mcp.server.fastmcp import Context, FastMCP
+    from mcp.server.transport_security import TransportSecuritySettings
 
     from . import auth
 
+    # The SDK's DNS-rebinding protection auto-enables when FastMCP's `host` is the default
+    # 127.0.0.1 — which it is here, because this server is MOUNTED into rvmc's FastAPI app and
+    # never binds a socket of its own. It then froze a localhost-only Host allowlist, so every
+    # request arriving through Traefik (Host: app.<domain>) was rejected with `421 Misdirected
+    # Request` — silently, INSIDE the tool channel: OWUI got no tools and the model answered by
+    # narrating tool calls as prose instead of running them.
+    #
+    # Turn the Host check off explicitly rather than chasing an allowlist: legitimate callers
+    # arrive under several Hosts (OWUI via the public origin, the per-project code-servers, and
+    # external MCP agents on the tailnet), and a missed one fails exactly this invisibly again.
+    # The check is browser-DNS-rebinding defence for a localhost dev server, which this is not:
+    # `_McpGate` demands a bearer/minted token or the Traefik-injected proxy secret, and the app
+    # registers no CORS middleware — a cross-origin POST needs a preflight (JSON content-type +
+    # the MCP Accept header are both non-simple) that has nothing to answer it, so no browser can
+    # reach this mount with ambient credentials in the first place.
+    #
     # streamable_http_path="/" so the endpoint is the mount root (/mcp or /mcp/<pid>),
     # not /mcp/<pid>/mcp.
-    m = FastMCP(f"rvmc-{pid}" if pid else "rvmc", stateless_http=True, streamable_http_path="/")
+    m = FastMCP(
+        f"rvmc-{pid}" if pid else "rvmc",
+        stateless_http=True,
+        streamable_http_path="/",
+        transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+    )
 
     def _check(instance_id: str) -> str:
         """Validate the VM exists (and is in this project, for a per-project endpoint).

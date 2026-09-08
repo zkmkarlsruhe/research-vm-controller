@@ -33,6 +33,7 @@ report surfaces ``authentik: flows-not-found`` rather than hiding it.
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -83,6 +84,11 @@ class ProjectProvisioner:
     def __init__(self, ctl) -> None:
         self.ctl = ctl
         self.cfg = ctl.config
+        #: Set by the API layer to mount /mcp/<pid> for a project created while the app runs
+        #: (the ASGI mounts are an api.py concern, but this is the one place every in-process
+        #: create — REST, MCP tool, admin reconcile — passes through). None outside the app,
+        #: e.g. in the CLI, where there is no server to mount anything on.
+        self.on_project_created: Callable[[str], None] | None = None
 
     # --- helpers ----------------------------------------------------------
     def _authentik_client(self):
@@ -134,6 +140,15 @@ class ProjectProvisioner:
         if not report.steps.get("registry", {}).get("ok", False):
             return report
         self._record_drive_path(pid, report)
+
+        # 1b) MCP: make sure this project's /mcp/<pid> endpoint exists. Without it the OWUI
+        #     tool-server registered in step 3 points at a 404 and the project's chat has no
+        #     tools until the next restart. Idempotent, and a no-op for an existing mount.
+        if self.on_project_created is not None:
+            try:
+                self.on_project_created(pid)
+            except Exception as e:  # never fail provisioning over the mount
+                report.errors.append(f"mcp-mount: {e}")
 
         # 2) authentik: groups + proxy app/provider + outpost (degrades on flows-not-found)
         ak = self._authentik_client()
