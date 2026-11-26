@@ -37,21 +37,21 @@ Run the same checks CI runs:
 poetry check --lock                  # keep poetry.lock in sync with pyproject.toml
 poetry run ruff check .
 poetry run ruff format --check .
-poetry run mypy rvmc guest-agent plugins scripts
+poetry run mypy rvmc scripts
 poetry run pytest
 
 # web (in web/)
-npm run lint && npm run format:check && npm run typecheck && npm run build
+npm run check && npm run typecheck && npm run build
 ```
 
 - **Never downgrade a dependency to make an error go away** — fix the root cause on the
   current version. `poetry check --lock` and the `tsc`/`vite build` gates exist to catch
   stale-lock / incompatible-peer situations; solve them forward.
 - Keep **secrets out of the tree** — runtime config goes through env vars / gitignored files
-  (`deploy/.env.example` is the reference). The tree is gitleaks-scanned.
-- The `guest-agent/` code ships **into** legacy guests (Python 2.5 on Win98, 2.7 on Win2000,
-  3.4 on XP); it is deliberately excluded from the py3.11+ linter/formatter — don't "modernize"
-  it. It's validated by running inside its guest, not by host ruff.
+  (`RVMC_*` settings in `rvmc/config.py` are the reference). The tree is gitleaks-scanned.
+- The in-guest agent lives in the sibling repo `vmctl-guest-agent`, not in this tree. Its code
+  ships **into** legacy guests (Python 2.5 on Win98, 2.7 on Win2000, 3.4 on XP) — don't
+  "modernize" it. It's validated by running inside its guest, not by host ruff.
 
 ## Commits & PRs
 
