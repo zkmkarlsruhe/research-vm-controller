@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
+from typing import Annotated
 
 import yaml
 from pydantic import Field, field_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 # This repo's root (research-vm-controller/). The real conservation plugins are NOT
 # kept in this core repo — they live in ONE external folder, each its own git-tracked
@@ -117,7 +119,9 @@ class RvmcConfig(BaseSettings):
     # path directly on :8000 and cannot do auth, so a client whose source IP is in one of
     # these CIDRs is allowed the backend request-handler (no plugin UI/state). Env
     # RVMC_GUEST_NETWORK_CIDRS is comma-separated.
-    guest_network_cidrs: list[str] = ["192.168.122.0/24"]
+    # NoDecode: pydantic-settings would JSON-decode a list field from the env before the
+    # validator runs, so a comma-separated value failed with SettingsError.
+    guest_network_cidrs: Annotated[list[str], NoDecode] = ["192.168.122.0/24"]
 
     @field_validator("plugins_dir", mode="after")
     @classmethod
@@ -129,9 +133,11 @@ class RvmcConfig(BaseSettings):
     @field_validator("guest_network_cidrs", mode="before")
     @classmethod
     def _split_guest_cidrs(cls, v):
-        # Accept a comma-separated string from the env (RVMC_GUEST_NETWORK_CIDRS) as well as
-        # a native list from the YAML config / defaults.
+        # Accept a comma-separated string or a JSON array from the env
+        # (RVMC_GUEST_NETWORK_CIDRS) as well as a native list from the YAML config / defaults.
         if isinstance(v, str):
+            if v.lstrip().startswith("["):
+                return json.loads(v)
             return [s.strip() for s in v.split(",") if s.strip()]
         return v
 
