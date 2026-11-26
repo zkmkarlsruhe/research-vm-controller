@@ -451,10 +451,17 @@ class AuthentikClient:
         if not self.configured:
             return {"ok": False, "reason": "authentik-not-configured"}
         try:
+            failed: list[dict] = []
             for gn in (group_name, admin_group_name):
                 grp = self.first("/api/v3/core/groups/?name=" + urllib.parse.quote(gn))
                 if grp:
-                    self.req("DELETE", "/api/v3/core/groups/{}/".format(grp["pk"]))
+                    status, body = self.req("DELETE", "/api/v3/core/groups/{}/".format(grp["pk"]))
+                    # 404 = already gone (concurrent delete) -> idempotent success
+                    if status not in (204, 404):
+                        failed.append({"group": gn, "status": status, "detail": str(body)[:200]})
+            if failed:
+                log.warning("authentik remove_project_access(%s) failed: %s", pid, failed)
+                return {"ok": False, "reason": "delete-failed", "failed": failed}
             return {"ok": True, "group": group_name, "admin_group": admin_group_name}
         except (urllib.error.URLError, OSError, KeyError, ValueError) as e:
             log.warning("authentik remove_project_access(%s) failed (non-fatal): %s", pid, e)

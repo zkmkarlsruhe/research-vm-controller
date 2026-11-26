@@ -21,6 +21,7 @@ class FakeSock:
     def __init__(self, server_frames: list[bytes]) -> None:
         self._inbuf = b"".join(server_frames)
         self.sent = b""
+        self.shut_wr = False
 
     def settimeout(self, _t: float) -> None:
         pass
@@ -31,6 +32,9 @@ class FakeSock:
     def recv(self, n: int) -> bytes:
         chunk, self._inbuf = self._inbuf[:n], self._inbuf[n:]
         return chunk
+
+    def shutdown(self, how: int) -> None:
+        self.shut_wr = True
 
     def close(self) -> None:
         pass
@@ -97,3 +101,25 @@ def test_auth_required_is_rejected(monkeypatch):
     frames = [b"RFB 003.008\n", bytes([1]), bytes([2])]
     with pytest.raises(VncError):
         _connect(monkeypatch, frames)
+
+
+def test_pointer_action_divides_out_guest_gain_around_centre(monkeypatch):
+    from rvmc.vnc_input import pointer_action
+
+    fake = FakeSock(_server_handshake(800, 600))
+    monkeypatch.setattr("socket.create_connection", lambda *a, **k: fake)
+    # Tiger: guest lands at c + 1.178*(p - c) -> target 778,121 is sent as 721,148
+    res = pointer_action("h", 1, 778, 121, gain=1.178)
+    assert (res["x"], res["y"], res["sent_x"], res["sent_y"]) == (778, 121, 721, 148)
+    assert fake.sent.endswith(struct.pack(">BBHH", 5, 0, 721, 148) * 2)
+
+
+def test_pointer_action_one_to_one_sends_target(monkeypatch):
+    from rvmc.vnc_input import pointer_action
+
+    fake = FakeSock(_server_handshake(640, 480))
+    monkeypatch.setattr("socket.create_connection", lambda *a, **k: fake)
+    res = pointer_action("h", 1, 80, 400)
+    assert "sent_x" not in res
+    assert fake.sent.endswith(struct.pack(">BBHH", 5, 0, 80, 400) * 2)
+    assert fake.shut_wr  # half-closed before close, so no RST drops unread events

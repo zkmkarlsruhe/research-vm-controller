@@ -50,7 +50,7 @@ def test_agent_has_full_shared_toolset_parity():
         "guest_reg_read",
         "capture_summary",
         "wbc_enable",
-        "wbc_apply_guest_proxy",
+        "wbc_install_guest_ca",
         "datalink_build",
         "create_snapshot",
         "plugin_scaffold",

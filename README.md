@@ -33,8 +33,8 @@ RVMC_AUTH_MODE=local poetry run rvmc serve     # http://127.0.0.1:8000
 ```
 
 Open the URL, create a project, clone a base VM, drive it in the browser. Handy knobs:
-`RVMC_DOCKER_CMD=docker` if your user is in the `docker` group (the default assumes
-passwordless-sudo docker); `RVMC_WEBSTORE_ENABLE=false` to skip the in-guest webstore's
+`RVMC_DOCKER_CMD` if your user is not in the `docker` group (default plain `docker`; root-only
+host calls such as iptables go through `RVMC_SUDO_CMD`, default `sudo -n`); `RVMC_WEBSTORE_ENABLE=false` to skip the in-guest webstore's
 iptables/sudo step.
 
 **Optional features — add a dependency, unlock a capability:**
@@ -51,7 +51,9 @@ For the multi-tenant **server** deployment (Traefik + Authentik forward-auth RBA
 ## Docs
 
 - [`PLAN.md`](PLAN.md) — design & build plan (domain model, flows, milestones)
+- [`research/`](research/) — deep-dive notes: snapshots, noVNC, guest I/O, network monitor, web-IDE/AI/MCP
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — checkout layout, dev setup, the checks CI runs
+- [`docs/iteration-report.md`](docs/iteration-report.md) — document an instance treatment against its retained reference and acceptance capture
 
 **Feedback:** [GitHub issues](https://github.com/zkmkarlsruhe/research-vm-controller/issues) or [hello@vmctl.org](mailto:hello@vmctl.org).
 

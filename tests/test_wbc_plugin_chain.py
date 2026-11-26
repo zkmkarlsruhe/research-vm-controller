@@ -89,14 +89,34 @@ def test_render_chain_no_plugin_archiving_off_is_empty(tmp_path):
     assert chain.strip() == ""
 
 
-def test_gateway_needed_true_for_plugin_only(tmp_path):
-    """gateway_needed is True when a shim is present even with archiving off (decoupling)."""
-    _write_plugin(tmp_path, "legacy-shim", backend_host="192.168.29.29")
-    wbc = _Wbc(tmp_path)
-    assert wbc._has_plugin_backends("proj-x") is True
+def _wbc_with_workspace(global_dir, workspace):
+    wbc = _Wbc(global_dir)
+    wbc._spawner = lambda: SimpleNamespace(plugins_dir=lambda pid: workspace)  # type: ignore[method-assign]
     # is_enabled reads state on disk; stub it False so gateway_needed rests purely on the plugin.
     wbc.is_enabled = lambda pid: False  # type: ignore[method-assign]
+    return wbc
+
+
+def test_gateway_needed_true_for_plugin_only(tmp_path):
+    """gateway_needed is True when the project's OWN workspace has a shim, archiving off (decoupling)."""
+    ws = tmp_path / "ws"
+    _write_plugin(ws, "legacy-shim", backend_host="192.168.29.29")
+    wbc = _wbc_with_workspace(tmp_path / "global", ws)
+    assert wbc._has_plugin_backends("proj-x") is True
     assert wbc.gateway_needed("proj-x") is True
+
+
+def test_global_shim_does_not_make_every_project_need_a_gateway(tmp_path):
+    """A shim in the GLOBAL registry is visible to every project; it must not turn a wbc-off
+    project into a gateway project (auto_proxy then baked the proxy into a golden, 2026-10-15)."""
+    _write_plugin(tmp_path / "global", "legacy-shim", backend_host="192.168.29.29")
+    (tmp_path / "ws").mkdir()
+    wbc = _wbc_with_workspace(tmp_path / "global", tmp_path / "ws")
+    assert wbc.gateway_needed("proj-x") is False
+    # ...but once a gateway runs, the global shim still joins the chain.
+    assert wbc._plugin_backends("proj-x") == [
+        ("192.168.29.29", "http://host.docker.internal:8000/_plugin/proj-x")
+    ]
 
 
 def test_gateway_not_needed_without_plugin_or_archiving(tmp_path):

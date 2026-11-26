@@ -33,6 +33,7 @@ report surfaces ``authentik: flows-not-found`` rather than hiding it.
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -40,6 +41,24 @@ from typing import Any
 from .auth import project_admin_group, project_group
 
 log = logging.getLogger(__name__)
+
+# A project id is interpolated verbatim into a Docker compose project + container names
+# (project_<pid> / code-project_<pid> / wbc-project_<pid>), a Docker network (proj_<pid>), a
+# Traefik router/service + path prefix, and an Authentik group (proj-<pid>). A space or special
+# char produces invalid Docker/Traefik names and silently breaks the project's routers (the
+# "Internet art and Ecosystems" bug — the compose up fails and the edge logs
+# `invalid character " " in host name`). Reject a non-slug id here, the one place every
+# create (REST, MCP tool, CLI) passes through, instead of emitting a half-broken stack.
+_PID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,49}")
+
+
+def _validate_pid(v: str) -> str:
+    if not _PID_RE.fullmatch(v or ""):
+        raise ValueError(
+            "project id must be a slug (1-50 chars of A-Z a-z 0-9 _ - , starting alphanumeric; "
+            "no spaces or special characters — it becomes a Docker/Traefik/group name)"
+        )
+    return v
 
 
 @dataclass
@@ -124,6 +143,7 @@ class ProjectProvisioner:
             default; False = skip.
         :param by: audit actor.
         """
+        _validate_pid(pid)
         groups = list(groups or [])
         members = list(members or [])
         report = ProvisionReport(project_id=pid)

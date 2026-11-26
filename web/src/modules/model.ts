@@ -24,6 +24,15 @@ export interface Instance {
   guest_os?: string;
   capabilities?: string[];
   log_sources?: string[];
+  // in-guest agent heartbeat verdict; null while stopped, agentless or not yet polled
+  agent?: "ok" | "slow" | "unreachable" | null;
+  work?: {
+    alive: boolean | null;
+    reason: string;
+    counter: string | null;
+    missing: string[];
+    checked_at: number | null;
+  } | null;
 }
 
 // One instance capability ("agent", "set_resolution", ...). Mirrors the backend
@@ -47,6 +56,8 @@ export type Capability =
 
 export interface BaseImage {
   id: string;
+  kind?: "golden" | "work";
+  artwork?: string | null;
   name?: string | null;
   os: string;
   agent: boolean;

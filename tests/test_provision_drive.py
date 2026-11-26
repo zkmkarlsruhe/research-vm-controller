@@ -1,6 +1,8 @@
 """Provisioner step 0 (research/68): drive skeleton + drive_path stamping,
 plus phase 2 — the per-project stores resolve into the drive."""
 
+import io
+
 from vmctl_core.drive import ArtworkDrive
 from vmctl_core.project import Registry
 
@@ -83,7 +85,7 @@ def test_stores_resolve_into_the_drive(tmp_path):
     drive = ArtworkDrive.create(tmp_path / "drives", "aw1")
 
     up = UploadStore(lambda pid: ArtworkDrive(tmp_path / "drives" / pid).uploads_dir)
-    rec = up.add("aw1", "artwork.zip", b"bytes", by="marc")
+    rec = up.add_stream("aw1", "artwork.zip", io.BytesIO(b"bytes"), by="marc")
     assert (drive.uploads_dir / rec["id"]).read_bytes() == b"bytes"
     assert (drive.uploads_dir / "uploads.json").exists()
 

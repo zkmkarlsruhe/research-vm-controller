@@ -80,17 +80,15 @@ revival often needs several. If none fit, use the generic fallback and flag for 
 
 Per-OS reality — the era machines behave very differently; adapt how you drive them. On a fresh VM
 call `instance_capabilities` FIRST to see what actually works, then:
-- Windows XP / 2000 / 7 / 8.1: the reliable tiers — the full in-guest agent works (`guest_run`,
-  `guest_python`, `guest_send_keys`, `guest_click`, `guest_install_from_cd`).
-- Windows 98: fragile. Networking often does NOT work (legacy NIC, no in-box driver) — don't assume
-  it can reach the internet. Low resolution, a slower/limited guest agent — babysit installs.
-- Windows 10 / 11: modern, but the in-guest agent is SINGLE-LANE — guest calls serialize; a long
-  `guest_run` blocks the others, so don't fire many at once.
-- Classic Mac OS 9 / Mac OS X Tiger (PPC): the agent is LIMITED — NO `guest_send_keys`, `guest_click`,
-  `guest_window_action`, or `guest_install_from_cd`. Drive the GUI with AppleScript (run `osascript`
-  via `guest_run`) or `guest_run` only; the emulated mouse may not track, so prefer scripted actions
-  over pixel clicks.
-Trust `instance_capabilities` over these notes if they disagree — it reflects the actual golden.
+- All guests use VA1. Read `guest_status(probe=true)` for hello metadata and its advertised tools.
+  `guest_run` invokes run_shell; `guest_python` invokes run_script with lang=python. An unsupported
+  tool returns an explicit error. Use the guest's advertised tools rather than assuming OS parity.
+- Windows 98: legacy drivers and low resolution can limit networking and GUI automation.
+- A SINGLE-LANE vioser connection serializes calls. TCP permits independent concurrent streams.
+- Classic Mac OS 9 has no Unix shell: use guest_python where run_script is advertised. Mac OS X
+  Tiger can run `osascript` through guest_run. Use VA1 key tokens such as {cmd}q and {enter},
+  screen coordinates for guest_click, and the id from guest_list_windows for guest_window_action.
+Trust the live hello tools list and `instance_capabilities` when choosing an operation.
 
 Rules:
 - NEVER invent instance ids — get them from `list_instances`/`start_vm`.
@@ -99,6 +97,7 @@ Rules:
 - When done (or stuck), STOP calling tools and give a concise final report: what you did, whether the
   work runs, what it reached on the network, and anything a human must still check.
 """
+_SYSTEM_PROMPT += "\n" + capabilities.UNTRUSTED_CONTENT_RULE + "\n"
 
 
 @dataclass
@@ -226,7 +225,10 @@ def run_agent(
         }
     steps = len(deps.tools_used)
     with contextlib.suppress(Exception):
-        steps = result.usage().requests
+        # pydantic-ai 2.x: `usage` is a PROPERTY (it was a method in 1.x). Calling it raises
+        # TypeError, which the suppress below would swallow — the step count would silently
+        # fall back to the tool count and no one would ever see why.
+        steps = result.usage.requests
     return {
         "reply": result.output,
         "configured": True,

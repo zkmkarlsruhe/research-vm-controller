@@ -141,25 +141,6 @@ export function WbcTab() {
     onError: err,
   });
 
-  const applyProxy = useMutation({
-    mutationFn: (iid: string) =>
-      post(`/api/v1/projects/${pid}/instances/${iid}/wbc/proxy/apply`, {}),
-    onSuccess: (r: any) =>
-      notifications.show({
-        color: "teal",
-        message: `Guest proxy set → ${r?.proxy ?? "ok"}`,
-      }),
-    onError: err,
-  });
-
-  const clearProxy = useMutation({
-    mutationFn: (iid: string) =>
-      post(`/api/v1/projects/${pid}/instances/${iid}/wbc/proxy/clear`, {}),
-    onSuccess: () =>
-      notifications.show({ color: "gray", message: "Guest proxy cleared" }),
-    onError: err,
-  });
-
   const installCa = useMutation({
     mutationFn: (iid: string) =>
       post(`/api/v1/projects/${pid}/instances/${iid}/wbc/ca/install`, {}),
@@ -208,8 +189,8 @@ export function WbcTab() {
             </Group>
             <Text size="xs" c="dimmed" mt={4}>
               Enabling brings up this project's archived-web proxy (proxy + pywb
-              + redis). Once it's running, route a VM's HTTP(S) traffic through
-              it (below) so dead / Wayback-only dependencies still load — served
+              + redis). Once it's running, every VM's HTTP(S) traffic goes
+              through it so dead / Wayback-only dependencies still load — served
               from this project's WARCs, then its cache, then the live Wayback
               Machine. The same switch is shown at the top of each VM; flipping
               either one changes both.
@@ -224,24 +205,8 @@ export function WbcTab() {
             onChange={(e) => toggle.mutate(e.currentTarget.checked)}
           />
         </Group>
-        {enabled && status.data?.proxy && (
-          <Text size="xs" c="dimmed" mt="sm">
-            guest HTTP(S) proxy address: <Code>{status.data.proxy}</Code> (on
-            the libvirt NAT gateway — not the docker network)
-          </Text>
-        )}
         {enabled && (
           <>
-            <Switch
-              mt="sm"
-              size="sm"
-              label="Auto-configure guest proxy on VM start"
-              description="Default ON. Turn off to leave guests' proxy settings untouched."
-              checked={status.data?.auto_proxy ?? view.auto_proxy ?? true}
-              onChange={(e) =>
-                saveCfg.mutate({ auto_proxy: e.currentTarget.checked })
-              }
-            />
             <Switch
               mt="sm"
               size="sm"
@@ -249,7 +214,7 @@ export function WbcTab() {
               description={
                 "Default ON. Terminates TLS at the proxy with a per-stack root CA the " +
                 "guest is made to trust, so https artworks resolve through the archive " +
-                "with no cert warning. The CA is installed into the guest on Apply proxy." +
+                "with no cert warning. The CA is installed into the guest when it starts." +
                 ((status.data?.https ?? view.https) &&
                 status.data?.ca_present === false
                   ? " (CA generates on first start.)"
@@ -276,14 +241,13 @@ export function WbcTab() {
             {instances.length > 0 && (
               <Stack gap={4} mt="md">
                 <Text size="sm" fw={600}>
-                  Use it on a VM
+                  Install the CA on a VM
                 </Text>
                 <Text size="xs" c="dimmed">
-                  Point a running guest's browser/system proxy at this project's
-                  proxy now (needs the in-guest agent). "Auto-configure guest
-                  proxy" above does this for you on VM start; use these to apply
-                  it immediately or to a VM already running. Apply also installs
-                  the MITM CA when HTTPS is on.
+                  The host intercepts every guest's :80/:443 and routes it
+                  through this proxy; no guest proxy setting is involved. The
+                  MITM CA is installed automatically when a VM starts; use this
+                  to reinstall it on a running VM (needs the in-guest agent).
                 </Text>
                 {instances.map((vm) => (
                   <Group key={vm.id} gap="xs">
@@ -295,17 +259,6 @@ export function WbcTab() {
                     </Badge>
                     <Button
                       size="compact-xs"
-                      variant="light"
-                      disabled={vm.state !== "running"}
-                      loading={
-                        applyProxy.isPending && applyProxy.variables === vm.id
-                      }
-                      onClick={() => applyProxy.mutate(vm.id)}
-                    >
-                      Apply proxy
-                    </Button>
-                    <Button
-                      size="compact-xs"
                       variant="subtle"
                       disabled={vm.state !== "running"}
                       loading={
@@ -314,18 +267,6 @@ export function WbcTab() {
                       onClick={() => installCa.mutate(vm.id)}
                     >
                       Install CA
-                    </Button>
-                    <Button
-                      size="compact-xs"
-                      variant="subtle"
-                      color="gray"
-                      disabled={vm.state !== "running"}
-                      loading={
-                        clearProxy.isPending && clearProxy.variables === vm.id
-                      }
-                      onClick={() => clearProxy.mutate(vm.id)}
-                    >
-                      Clear
                     </Button>
                   </Group>
                 ))}
@@ -390,6 +331,40 @@ export function WbcTab() {
               setForm((f) => ({ ...f, live_fallback: e.currentTarget.checked }))
             }
           />
+          <Tooltip
+            multiline
+            w={320}
+            label="Follow the archive's own redirects (e.g. www.example.org → www1.example.org) and serve the final page. For period players that cannot follow a redirect; browsers can leave it off."
+          >
+            <Switch
+              label="Follow redirects"
+              mt="lg"
+              checked={view.follow_redirects ?? false}
+              onChange={(e) =>
+                setForm((f) => ({
+                  ...f,
+                  follow_redirects: e.currentTarget.checked,
+                }))
+              }
+            />
+          </Tooltip>
+          <Tooltip
+            multiline
+            w={320}
+            label="Show the proxy's bar on top of every page. It adds markup and a link to the page, so works that read the page themselves (e.g. a work that counts links) should have it off."
+          >
+            <Switch
+              label="Header bar"
+              mt="lg"
+              checked={view.header_bar ?? true}
+              onChange={(e) =>
+                setForm((f) => ({
+                  ...f,
+                  header_bar: e.currentTarget.checked,
+                }))
+              }
+            />
+          </Tooltip>
           <Button
             mt="lg"
             disabled={!dirty}

@@ -2,15 +2,15 @@
 
 Regression for the "Internet art and Ecosystems" bug: a space (or other special char) in the
 project id produced invalid Docker container / Traefik service names and silently broke the
-project's routers (`invalid character " " in host name` at the edge). The API must reject it.
+project's routers (`invalid character " " in host name` at the edge). The provisioner — the one
+path every create (REST, MCP tool, CLI) runs through — must reject it before any step runs.
 """
 
 from __future__ import annotations
 
 import pytest
-from pydantic import ValidationError
 
-from rvmc.api import CreateProject, ProvisionRequest
+from rvmc.provision import ProjectProvisioner, _validate_pid
 
 
 @pytest.mark.parametrize(
@@ -28,10 +28,11 @@ from rvmc.api import CreateProject, ProvisionRequest
     ],
 )
 def test_non_slug_id_rejected(bad: str) -> None:
-    with pytest.raises(ValidationError):
-        CreateProject(id=bad)
-    with pytest.raises(ValidationError):
-        ProvisionRequest(id=bad)
+    with pytest.raises(ValueError):
+        _validate_pid(bad)
+    # ensure() validates first: an uninitialised provisioner never reaches a step.
+    with pytest.raises(ValueError):
+        ProjectProvisioner.__new__(ProjectProvisioner).ensure(bad)
 
 
 @pytest.mark.parametrize(
@@ -39,5 +40,4 @@ def test_non_slug_id_rejected(bad: str) -> None:
     ["demo-cycle", "web3d-vrml", "demo", "gc", "isoa", "1", "project_1", "MyProj-2"],
 )
 def test_slug_id_accepted(ok: str) -> None:
-    assert CreateProject(id=ok).id == ok
-    assert ProvisionRequest(id=ok).id == ok
+    assert _validate_pid(ok) == ok

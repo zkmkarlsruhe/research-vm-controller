@@ -49,7 +49,7 @@ def _stub_instance_view(appmod, monkeypatch):
     monkeypatch.setattr(
         appmod.ctl,
         "instance_view",
-        lambda inst: {"id": inst.id, "name": inst.name, "project": inst.project_id},
+        lambda inst, states=None: {"id": inst.id, "name": inst.name, "project": inst.project_id},
     )
 
 
@@ -76,6 +76,39 @@ def client(appmod):
 
 
 # ---- world: two projects, each with one instance ---------------------------
+def test_catalog_exposes_kind_and_artwork(client, appmod, monkeypatch, tmp_path):
+    path = tmp_path / "catalog.yaml"
+    path.write_text("""bases:
+- id: clean
+  name: Clean OS
+  path: clean.qcow2
+  os: linux
+  agent: true
+  notes: Clean install
+- id: preserved
+  path: work.qcow2
+  os: macos-7
+  kind: work
+  artwork: example-work
+""")
+    monkeypatch.setattr(appmod.ctl.config, "catalog_path", path)
+    monkeypatch.setattr(appmod.ctl, "_catalog_cache", None)
+    response = client.get("/api/v1/catalog", headers=ak("marc", ["rvmc-owner"]))
+    assert response.status_code == 200
+    golden, work = response.json()
+    assert golden == {
+        "id": "clean",
+        "name": "Clean OS",
+        "os": "linux",
+        "agent": True,
+        "notes": "Clean install",
+        "kind": "golden",
+        "artwork": None,
+    }
+    assert work["kind"] == "work"
+    assert work["artwork"] == "example-work"
+
+
 @pytest.fixture
 def world(appmod):
     from vmctl_core.instance import VMInstance
@@ -297,11 +330,36 @@ def test_user_denied_admin_ops(client, world, monkeypatch, appmod):
     assert client.post("/api/v1/projects", json={"id": "x", "groups": []}).status_code == 403
 
 
+def test_user_denied_plugin_bind(client, world, monkeypatch, appmod):
+    # bind runs the plugin module inside the controller process => project-admin only,
+    # on the REST route and on the shared capability (MCP tool + in-app agent).
+    monkeypatch.setattr(appmod, "bind_project_plugins", lambda pid: {"ok": True, "project": pid})
+    as_(client, DEMO_USER)
+    assert client.post("/api/v1/projects/demo/plugins/bind").status_code == 403
+    from fastapi import HTTPException
+
+    from rvmc import capabilities
+
+    member = appmod.auth.User(username="stud", role="researcher", groups=["proj-demo"])
+    with pytest.raises(HTTPException) as e:
+        capabilities.REGISTRY["plugin_bind"].fn(appmod.ctl, "demo", member)
+    assert e.value.status_code == 403
+    # writing plugin files stays member-level
+    monkeypatch.setattr(appmod.ctl, "write_plugin_file", lambda *a, **k: {"ok": True})
+    r = client.put(
+        "/api/v1/projects/demo/plugins/file", json={"path": "p/plugin.py", "content": ""}
+    )
+    assert r.status_code == 200
+    # a project-admin of THIS project may bind
+    as_(client, DEMO_ADMIN)
+    assert client.post("/api/v1/projects/demo/plugins/bind").status_code == 200
+
+
 def test_user_safe_ops_allowed(client, world, monkeypatch, appmod):
     as_(client, DEMO_USER)
     # soft power action allowed for a member (stub the backend; gate must pass first)
     monkeypatch.setattr(appmod.ctl, "power_action", lambda *a, **k: None)
-    monkeypatch.setattr(appmod.ctl, "instance_view", lambda inst: {"id": "inst-demo"})
+    monkeypatch.setattr(appmod.ctl, "instance_view", lambda inst, states=None: {"id": "inst-demo"})
     assert (
         client.post("/api/v1/instances/inst-demo/power", json={"action": "shutdown"}).status_code
         == 200
@@ -434,3 +492,140 @@ def test_cookie_is_not_an_identity(appmod):
     req = Request(scope)
     with pytest.raises(Exception):  # HTTPException 401 — no outpost header
         appmod.auth.current_user(req, cfg)
+
+
+def test_owner_tool_patch_forwards_family_and_slug(client, world, monkeypatch, appmod):
+    # family/slug are EDITABLE in the tools library; the PATCH model must not drop them.
+    seen = {}
+    monkeypatch.setattr(
+        appmod.ctl, "update_tool", lambda tid, by, **kw: seen.update(kw) or {"id": tid}
+    )
+    as_(client, OWNER)
+    r = client.patch("/api/v1/tools/t1", json={"family": "max", "slug": "runtime-mac"})
+    assert r.status_code == 200
+    assert seen == {"family": "max", "slug": "runtime-mac"}
+
+
+@pytest.fixture
+def work_result(appmod, monkeypatch):
+    detail = {
+        "alive": True,
+        "reason": "ok",
+        "counter": "ticks",
+        "missing": [],
+        "checked_at": 123.0,
+        "cur_app": "Example App 1.0",
+        "ticks": 789,
+    }
+    calls = []
+    monkeypatch.setattr(appmod.ctl, "work_status", lambda iid: calls.append(iid) or detail)
+    return {"untrusted": True, **detail}, calls
+
+
+def test_work_status_read_only_api(appmod, client, world, work_result):
+    detail, calls = work_result
+    assert client.get("/api/v1/instances/inst-demo/work").status_code == 401
+    token = mint(appmod, "demo", DEMO_USER, scopes=["read-only"])
+    headers = bearer(token)
+    response = client.get("/api/v1/instances/inst-demo/work", headers=headers)
+    assert response.status_code == 200
+    assert response.json() == detail
+    assert client.get("/api/v1/instances/inst-verify/work", headers=headers).status_code == 403
+    assert client.get("/api/v1/instances/missing/work", headers=headers).status_code == 404
+    assert calls == ["inst-demo"]
+
+
+def test_work_status_read_only_mcp(appmod, world, work_result, monkeypatch):
+    from types import SimpleNamespace
+
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    from rvmc import capabilities
+    from rvmc.mcp_tools import build_mcp
+
+    detail, calls = work_result
+    token = mint(appmod, "demo", DEMO_USER, scopes=["read-only"])
+    headers = bearer(token)
+    server = build_mcp(appmod.ctl, "demo")
+    tool = server._tool_manager.get_tool("work_status")
+    assert tool.annotations.read_only_hint
+    ctx = SimpleNamespace(request_context=SimpleNamespace(request=SimpleNamespace(headers=headers)))
+    assert tool.fn("inst-demo", ctx) == detail
+    with pytest.raises(ToolError, match="not in project"):
+        tool.fn("inst-verify", ctx)
+    with pytest.raises(ToolError, match="not found"):
+        tool.fn("missing", ctx)
+    assert calls == ["inst-demo"]
+    assert not capabilities.REGISTRY["work_status"].mutates
+    # Global endpoints still enforce project membership for this read-only tool.
+    global_tool = build_mcp(appmod.ctl)._tool_manager.get_tool("work_status")
+    monkeypatch.setattr(
+        appmod.auth,
+        "user_from_mcp",
+        lambda *a, **kw: appmod.auth.User(
+            username="outsider",
+            role="researcher",
+            groups=["proj-verify"],
+        ),
+    )
+    with pytest.raises(ToolError):
+        global_tool.fn("inst-demo", ctx)
+    assert calls == ["inst-demo"]
+
+
+def test_work_status_without_probe_returns_422(appmod, client, world, monkeypatch):
+    from rvmc.controller import CapabilityUnsupported
+
+    def unsupported(iid):
+        raise CapabilityUnsupported("this instance has no work probe")
+
+    monkeypatch.setattr(appmod.ctl, "work_status", unsupported)
+    as_(client, DEMO_USER)
+    response = client.get("/api/v1/instances/inst-demo/work")
+    assert response.status_code == 422
+    assert response.json() == {"detail": "this instance has no work probe"}
+
+
+def test_guest_process_list_read_only_api(appmod, client, world, monkeypatch):
+    from types import SimpleNamespace
+
+    calls = []
+    rows = [{"pid": "1", "name": "init"}]
+    monkeypatch.setattr(
+        appmod.ctl,
+        "guest_call",
+        lambda iid, tool: calls.append((iid, tool)) or SimpleNamespace(payload=rows),
+    )
+    route = "/api/v1/instances/inst-demo/guest/processes"
+    assert client.get(route).status_code == 401
+    token = mint(appmod, "demo", DEMO_USER, scopes=["read-only"])
+    response = client.get(route, headers=bearer(token))
+    assert response.status_code == 200 and response.json() == rows
+    assert (
+        client.get(route.replace("inst-demo", "inst-verify"), headers=bearer(token)).status_code
+        == 403
+    )
+    assert (
+        client.get(route.replace("inst-demo", "missing"), headers=bearer(token)).status_code == 404
+    )
+    assert calls == [("inst-demo", "list_processes")]
+
+
+def test_guest_process_list_handler_scopes_before_calling_agent(appmod, world, monkeypatch):
+    from types import SimpleNamespace
+
+    calls = []
+    rows = [{"pid": "1", "name": "init"}]
+    monkeypatch.setattr(
+        appmod.ctl,
+        "guest_call",
+        lambda iid, tool: calls.append((iid, tool)) or SimpleNamespace(payload=rows),
+    )
+    user = appmod.User(username="stud", groups=["proj-demo"])
+    assert appmod.guest_process_list("inst-demo", user) == rows
+    with pytest.raises(appmod.HTTPException) as exc:
+        appmod.guest_process_list("inst-verify", user)
+    assert exc.value.status_code == 403
+    with pytest.raises(KeyError):
+        appmod.guest_process_list("missing", user)
+    assert calls == [("inst-demo", "list_processes")]

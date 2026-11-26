@@ -6,11 +6,13 @@ to drive that project's VMs. We register the connection by mutating OWUI's confi
 (KB ask-marc MCP wiring) — then restart OWUI so it reloads (this stack runs OWUI on
 sqlite, no Redis cache to bust).
 
-Scoping: if an OWUI group named `proj-<pid>` exists (created by OIDC group-sync once a
-member logs in), the connection is `access_control.read`-scoped to it, so only that
-project's group sees the tool. Before anyone has logged in the group won't exist yet —
-we then register UNSCOPED (admins still see it) and you can re-run after first login to
-scope it. Channel auth is the `X-RVMC-MCP-Token` (sent as `Authorization: Bearer`; the
+Scoping: the connection gets a read grant for the OWUI group `proj-<pid>` in
+`config.access_grants` (the OWUI >= 0.12 format; `has_connection_access` reads only that,
+and a connection without grants is admin-only). The registrar creates the group when it is
+missing: this OWUI runs with `ENABLE_OAUTH_GROUP_CREATION` off, so OIDC login only syncs
+membership of groups that already exist (the Authentik `groups` claim carries
+`proj-<pid>`, provision.py adds members there). Admins still see every connection
+(BYPASS_ADMIN_ACCESS_CONTROL). Channel auth is the `X-RVMC-MCP-Token` (sent as `Authorization: Bearer`; the
 controller's _McpGate accepts it); per-user RBAC is enforced controller-side regardless.
 """
 
@@ -30,23 +32,48 @@ from pathlib import Path
 # after an OWUI upgrade. Both branches are kept so the registrar works pre- and post-
 # migration.
 _INSERT = r"""
-import sqlite3, json
+import sqlite3, json, time, uuid
 c = sqlite3.connect("/app/backend/data/webui.db")
 gids = []
+created = False
 try:
     for (gid,) in c.execute('SELECT id FROM "group" WHERE name=?', (%(group)r,)):
         gids.append(gid)
+    if not gids and %(enable)s:
+        # OIDC group-sync only fills groups that exist (group creation is off), so create
+        # proj-<pid> here; members land in it on their next login.
+        gcols = [r[1] for r in c.execute('PRAGMA table_info("group")')]
+        now = int(time.time())
+        owner = ""
+        try:
+            r = c.execute("SELECT id FROM user WHERE role='admin' ORDER BY created_at LIMIT 1").fetchone()
+            owner = r[0] if r else ""
+        except Exception:
+            pass
+        row = {"id": str(uuid.uuid4()), "user_id": owner, "name": %(group)r,
+               "description": "vmctl project " + %(group)r + " (rvmc OIDC group)",
+               "data": json.dumps({"config": {}}), "created_at": now, "updated_at": now}
+        row = {k: v for k, v in row.items() if k in gcols}
+        c.execute('INSERT INTO "group" (%%s) VALUES (%%s)' %% (", ".join(row), ", ".join("?" * len(row))),
+                  list(row.values()))
+        gids.append(row["id"])
+        created = True
 except Exception:
     pass
 tid = %(tid)r
 
 def _conn():
-    conn = {"type": "mcp", "url": %(url)r, "key": %(token)r, "auth_type": "bearer",
+    # `path` is required by OWUI >= 0.11 (ToolServerConnection.path: str); unused for type mcp.
+    # Without it GET /api/v1/configs/tool_servers 500s and logs every stored key in plaintext.
+    conn = {"type": "mcp", "url": %(url)r, "path": "", "key": %(token)r, "auth_type": "bearer",
             "info": {"id": tid, "name": %(name)r,
                      "description": "Drive this project's research VMs: screen, power, snapshots, in-guest agent."},
             "config": {"enable": True}}
     if gids:
-        conn["access_control"] = {"read": {"group_ids": gids}}
+        # OWUI >= 0.12 reads only config.access_grants; no grants = admin-only.
+        conn["config"]["access_grants"] = [
+            {"principal_type": "group", "principal_id": g, "permission": "read"} for g in gids
+        ]
     return conn
 
 cols = [r[1] for r in c.execute("PRAGMA table_info(config)")]
@@ -88,7 +115,7 @@ else:
         c.execute("UPDATE config SET data=?, updated_at=datetime('now') WHERE id=?", (json.dumps(cfg), cfg_id))
     mode = "legacy:" + ("newconfig" if new else "merged")
 c.commit()
-print("OWUI_TS", tid, ("scoped:" + ",".join(gids)) if gids else ("removed" if not %(enable)s else "UNSCOPED"), mode)
+print("OWUI_TS", tid, ("scoped:" + ",".join(gids) + (" group-created" if created else "")) if gids else ("removed" if not %(enable)s else "UNSCOPED"), mode)
 """
 
 

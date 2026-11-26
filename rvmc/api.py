@@ -16,7 +16,7 @@ import ipaddress
 import json
 import logging
 import os
-import re
+import threading
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any
@@ -25,16 +25,18 @@ from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Respon
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.responses import Response as RawResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 from starlette.routing import Mount
+from vmctl_core.agentwire import AgentError
 from vmctl_core.guestos import Capability
 from vmctl_core.plugins import PluginRegistry, PluginRequest, load_plugins
 
-from . import agent_chat, auth, owui_promote
+from . import agent_chat, auth, capabilities, owui_promote
 from .auth import User
 from .config import RvmcConfig
 from .controller import CapabilityUnsupported, ProjectDeleteError, ResearchController
+from .guest_bridge import GUEST_EXEC_MARGIN, exec_timeout
 
 logger = logging.getLogger(__name__)
 
@@ -184,8 +186,6 @@ def me(request: Request) -> User:
         if read_only and request.method.upper() not in ("GET", "HEAD", "OPTIONS"):
             raise HTTPException(status_code=403, detail="this API token is read-only")
         request.state.api_token = _ApiTokenCtx(pid=pid, read_only=read_only)
-        with suppress(Exception):
-            ctl._audit(tok_user.username, "api_token_use", pid, via="rest", path=request.url.path)
         return tok_user
     return auth.current_user(request, config)
 
@@ -259,33 +259,9 @@ def _admin_instance(iid: str, user: User):
 
 
 # --- bodies -----------------------------------------------------------------
-# A project id is interpolated verbatim into a Docker compose project + container names
-# (project_<pid> / code-project_<pid> / wbc-project_<pid>), a Docker network (proj_<pid>), a
-# Traefik router/service + path prefix, and an Authentik group (proj-<pid>). A space or special
-# char produces invalid Docker/Traefik names and silently breaks the project's routers (the
-# "Internet art and Ecosystems" bug — the compose up fails and the edge logs
-# `invalid character " " in host name`). Reject a non-slug id at the API boundary instead of
-# emitting a half-broken stack.
-_PID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,49}")
-
-
-def _validate_pid(v: str) -> str:
-    if not _PID_RE.fullmatch(v or ""):
-        raise ValueError(
-            "project id must be a slug (1-50 chars of A-Z a-z 0-9 _ - , starting alphanumeric; "
-            "no spaces or special characters — it becomes a Docker/Traefik/group name)"
-        )
-    return v
-
-
 class CreateProject(BaseModel):
     id: str
     groups: list[str] = []
-
-    @field_validator("id")
-    @classmethod
-    def _slug_id(cls, v: str) -> str:
-        return _validate_pid(v)
 
 
 class ProjectGroups(BaseModel):
@@ -313,11 +289,6 @@ class ProvisionRequest(BaseModel):
     members: list[AddMember] = []
     wbc: bool | None = None
 
-    @field_validator("id")
-    @classmethod
-    def _slug_id(cls, v: str) -> str:
-        return _validate_pid(v)
-
 
 class ProjectNotes(BaseModel):
     notes: str
@@ -329,6 +300,8 @@ class StartInstance(BaseModel):
 
 class PowerAction(BaseModel):
     action: str
+    # stop/restart: skip the guest's clean shutdown and power off at once (the pre-graceful behaviour)
+    force: bool = False
 
 
 class QmpBackstop(BaseModel):
@@ -405,9 +378,8 @@ class WbcConfigBody(BaseModel):
     access_mode: str | None = None  # open | allowlist
     live_fallback: bool | None = None  # append live Wayback to the chain (question 3)
     follow_redirects: bool | None = None  # follow archive redirects server-side (period clients)
-    auto_proxy: bool | None = None  # auto-config the guest browser proxy on VM start
+    header_bar: bool | None = None  # inject the proxy's top bar into pages (off for period clients)
     https: bool | None = None  # MITM https with the trusted root CA
-    transparent: bool | None = None  # DNAT raw-socket :80 to wbc (Director/Flash/Java clients)
 
 
 class WbcOrderBody(BaseModel):
@@ -429,9 +401,7 @@ class WbcGlobalBody(BaseModel):
     speed_user_override: bool | None = None
     access_mode: str | None = None  # open | allowlist
     live_fallback: bool | None = None
-    auto_proxy: bool | None = None  # default for auto-configuring the guest proxy
     https: bool | None = None  # default for MITM https with the trusted CA
-    transparent: bool | None = None  # default for the transparent raw-socket :80 intercept
 
 
 # --- app --------------------------------------------------------------------
@@ -462,24 +432,74 @@ async def lifespan(app: FastAPI):
         ctl.webstore.start()
     except Exception as e:
         logger.warning("guest web store not started: %s", e)
-    # outbound poll rung: open the API port to the guest bridges so a guest can reach
-    # /agent/poll/* at its gateway (gated by poll_rung_fallback_enable; no-op otherwise).
-    try:
-        logger.info("agent poll input-accept: %s", ctl.ensure_poll_input_accept())
-    except Exception as e:
-        logger.warning("agent poll input-accept failed: %s", e)
-    # transparent HTTP intercept (rvmc.transparent): the stack-wide listener + its
-    # INPUT ACCEPT for raw-socket period clients (Director/Flash/Java). Idempotent /
-    # best-effort; the per-instance DNAT is applied later on wbc proxy-apply.
+    # transparent HTTP intercept (rvmc.transparent): the stack-wide listener + its INPUT
+    # ACCEPT, then the capture rules of every project that needs its gateway (idempotent,
+    # -C first) and none for the rest. Drops per-instance rules an older rvmc left behind.
     try:
         ctl.transparent.start()
+        ctl.transparent.drop_instance_rules()
+        synced = ctl.transparent_sync_all()
+        logger.info(
+            "transparent capture: %s",
+            {
+                pid: r.get("action") or r.get("skipped") or r.get("error") or "off"
+                for pid, r in synced.items()
+            },
+        )
     except Exception as e:
         logger.warning("transparent intercept not started: %s", e)
+
+    # wbc image pin bump (Renovate -> autodeploy -> rvmc restart): running proxies still run the
+    # OLD image. Recreate them on the current pin in the background (docker pulls can take a
+    # while); after transparent_sync_all so its proxy_running check cannot race a recreate.
+    def _reconcile_wbc_images() -> None:
+        # first finish the gateway up/downs the restart cut (own compose scope, project lock)
+        try:
+            for r in ctl.wbc.resume_inflight():
+                pid = r.pop("pid")
+                r["transparent"] = ctl._transparent_sync(pid)
+                ctl._audit(
+                    "rvmc",
+                    "wbc_inflight_resumed" if r["ok"] else "wbc_inflight_resume_failed",
+                    pid,
+                    **r,
+                )
+                logger.info("wbc in-flight resume %s: %s", pid, r)
+        except Exception as e:
+            logger.warning("wbc in-flight resume failed: %s", e)
+        try:
+            for r in ctl.wbc.reconcile_images([p.id for p in ctl.list_projects()]):
+                pid = r.pop("pid")
+                if r["ok"]:
+                    r["transparent"] = ctl._transparent_sync(pid)
+                ctl._audit(
+                    "rvmc",
+                    "wbc_image_reconciled" if r["ok"] else "wbc_image_reconcile_failed",
+                    pid,
+                    **r,
+                )
+                logger.info("wbc image reconcile %s: %s", pid, r)
+        except Exception as e:
+            logger.warning("wbc image reconcile failed: %s", e)
+
+    threading.Thread(target=_reconcile_wbc_images, name="wbc-image-reconcile", daemon=True).start()
+
+    # a restart ended the post-start CA threads of guests that were still booting: resume them
+    def _resume_wbc_autoconfig() -> None:
+        try:
+            logger.info("wbc auto-config resumed for %s", ctl.wbc_autoconfig_resume())
+        except Exception as e:
+            logger.warning("wbc auto-config resume failed: %s", e)
+
+    threading.Thread(
+        target=_resume_wbc_autoconfig, name="wbc-autoconfig-resume", daemon=True
+    ).start()
+    ctl.start_heartbeat()  # one raw ping per running instance every agent_heartbeat_interval
     # front-door router gateway (rvmc.router_gateway, P2): the in-process HTTP proxy a
     # router-flipped project's guest points at INSTEAD of wbc. Serves the plugin rung-0
     # directly (method+body native); wbc becomes a fetch rung for archive projects. Reuses
     # the transparent intercept's source-IP->project resolver. Best-effort; runs alongside
-    # wbc (a project is flipped by router_apply_guest_proxy, reversible).
+    # wbc (the transparent :80 door relays to it when router_primary is on).
     if getattr(config, "router_gateway_enable", True):
         try:
             from .router_gateway import RouterGateway
@@ -737,6 +757,17 @@ async def _del_err(_: Request, e: ProjectDeleteError):
     return JSONResponse(status_code=503, content={"detail": str(e)})
 
 
+@app.exception_handler(AgentError)
+async def _guest_err(_: Request, e: AgentError):
+    status = 422 if e.code in ("unsupported", "unknown_tool", "bad_args") else 409
+    return JSONResponse(status_code=status, content={"detail": str(e), "code": e.code})
+
+
+@app.exception_handler(OSError)
+async def _guest_transport_err(_: Request, e: OSError):
+    return JSONResponse(status_code=503, content={"detail": str(e)})
+
+
 @app.exception_handler(RuntimeError)
 async def _rt_err(_: Request, e: RuntimeError):
     return JSONResponse(status_code=409, content={"detail": str(e)})
@@ -808,7 +839,15 @@ def logout():
 @app.get("/api/v1/catalog", operation_id="list_catalog", tags=["catalog"])
 def list_catalog(user: User = Depends(me)):
     return [
-        {"id": b.id, "name": b.name, "os": b.os, "agent": b.agent, "notes": b.notes}
+        {
+            "id": b.id,
+            "name": b.name,
+            "os": b.os,
+            "agent": b.agent,
+            "notes": b.notes,
+            "kind": b.kind,
+            "artwork": b.artwork,
+        }
         for b in ctl.catalog().bases
     ]
 
@@ -1052,44 +1091,6 @@ def list_api_tokens(pid: str, user: User = Depends(me)):
 )
 def revoke_api_token(pid: str, tid: str, user: User = Depends(me)):
     """Revoke (delete) an API token. Members may only revoke their own; admins any."""
-    return _revoke_token(pid, tid, user)
-
-
-# Backward-compat aliases: the original /mcp-tokens routes the SPA + earlier clients use.
-# Same store, same behaviour — kept so existing minted tokens + callers keep working.
-@app.post(
-    "/api/v1/projects/{pid}/mcp-tokens",
-    operation_id="mint_mcp_token",
-    tags=["api-tokens"],
-    response_model=ApiTokenRow,
-    include_in_schema=False,
-)
-def mint_mcp_token(pid: str, body: MintApiToken, user: User = Depends(me)):
-    """Deprecated alias of mint_api_token (kept for backward compatibility)."""
-    return _mint_token(pid, body, user)
-
-
-@app.get(
-    "/api/v1/projects/{pid}/mcp-tokens",
-    operation_id="list_mcp_tokens",
-    tags=["api-tokens"],
-    response_model=list[ApiTokenRow],
-    include_in_schema=False,
-)
-def list_mcp_tokens(pid: str, user: User = Depends(me)):
-    """Deprecated alias of list_api_tokens (kept for backward compatibility)."""
-    return _list_tokens(pid, user)
-
-
-@app.delete(
-    "/api/v1/projects/{pid}/mcp-tokens/{tid}",
-    operation_id="revoke_mcp_token",
-    tags=["api-tokens"],
-    response_model=RevokedToken,
-    include_in_schema=False,
-)
-def revoke_mcp_token(pid: str, tid: str, user: User = Depends(me)):
-    """Deprecated alias of revoke_api_token (kept for backward compatibility)."""
     return _revoke_token(pid, tid, user)
 
 
@@ -1396,6 +1397,19 @@ def analysis_kb_doc(pid: str, name: str, user: User = Depends(me)):
         raise HTTPException(status_code=404, detail=f"kb doc {name!r} not found") from None
 
 
+@app.get(
+    "/api/v1/projects/{pid}/analysis/pdf/{name}", operation_id="analysis_pdf", tags=["workspace"]
+)
+def analysis_pdf(pid: str, name: str, user: User = Depends(me)):
+    """report.pdf (technical annex) or researcher-report.pdf off the drive; 404 until written."""
+    _access_project(pid, user)
+    try:
+        path = ctl.analysis.pdf_path(pid, name)
+    except KeyError:
+        raise HTTPException(status_code=404, detail=f"{name!r} not written (yet)") from None
+    return FileResponse(path, media_type="application/pdf", filename=f"{pid}-{name}")
+
+
 # --- helpers: stock the drive's helpers/ from the tools library (research/68 §3) --
 @app.get("/api/v1/projects/{pid}/helpers", operation_id="helpers_list", tags=["workspace"])
 def helpers_list(pid: str, user: User = Depends(me)):
@@ -1502,7 +1516,12 @@ def wbc_enable(pid: str, user: User = Depends(me)):
 @app.post("/api/v1/projects/{pid}/wbc/disable", operation_id="wbc_disable", tags=["workspace"])
 def wbc_disable(pid: str, user: User = Depends(me)):
     _access_project(pid, user)
-    return ctl.wbc_disable(pid)
+    res = ctl.wbc_disable(pid)
+    if not res.get("ok"):
+        raise HTTPException(
+            status_code=502, detail=f"wbc disable failed: {res.get('error') or res}"
+        )
+    return res
 
 
 @app.get("/api/v1/projects/{pid}/wbc/status", operation_id="wbc_status", tags=["workspace"])
@@ -1545,9 +1564,11 @@ async def wbc_add_warc(pid: str, file: UploadFile = File(...), user: User = Depe
     """Attach a WARC: lands in the project's WARC dir (mounted into pywb), which
     indexes + serves it ahead of the live Wayback fallback (question 1)."""
     _access_project(pid, user)
-    data = await file.read()
     try:
-        return ctl.wbc_add_warc(pid, file.filename or "archive.warc.gz", data, by=user.username)
+        # Streamed to disk under the files_max_mb cap in the threadpool (same as artwork_add).
+        return await run_in_threadpool(
+            ctl.wbc_add_warc, pid, file.filename or "archive.warc.gz", file.file, user.username
+        )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
 
@@ -1628,142 +1649,6 @@ def wbc_disable_all(user: User = Depends(admin_user)):
     return {"results": ctl.wbc_disable_all()}
 
 
-# ============================================================================
-# === wbc guest-proxy auto-config (APPENDED BLOCK — wbc section) ==============
-# Self-contained so it merges cleanly with concurrent OWUI/api.py work. Points a
-# running guest's browser/system proxy at this project's wbc proxy. The guest is on
-# libvirt's NAT bridge and CANNOT reach wbc-project_<pid> by docker DNS, so the proxy
-# is published on the virbr0 gateway at a per-project host port (see rvmc/wbc.py
-# guest_proxy_addr); these endpoints push that address into the guest via the agentbox.
-# Project-member gated, matching the other wbc endpoints.
-@app.post(
-    "/api/v1/projects/{pid}/instances/{iid}/wbc/proxy/apply",
-    operation_id="wbc_apply_guest_proxy",
-    tags=["workspace"],
-)
-def wbc_apply_guest_proxy(pid: str, iid: str, user: User = Depends(me)):
-    """Point the running guest's browser/system proxy at this project's wbc proxy
-    (WinINET+WinHTTP on Windows, env/gsettings on Linux). Requires the in-guest
-    agentbox to be reachable; 409 if wbc isn't enabled or the guest is unreachable."""
-    _access_project(pid, user)
-    inst = ctl.registry.get_instance(iid)
-    if inst.project_id != pid:
-        raise HTTPException(status_code=404, detail="instance not in project")
-    return ctl.wbc_apply_guest_proxy(iid, by=user.username)
-
-
-@app.post(
-    "/api/v1/projects/{pid}/instances/{iid}/router/proxy/apply",
-    operation_id="router_apply_guest_proxy",
-    tags=["workspace"],
-)
-def router_apply_guest_proxy(pid: str, iid: str, user: User = Depends(me)):
-    """Flip the running guest onto the FRONT-DOOR ROUTER (gateway:router_port) instead of
-    wbc — the P2 cutover. The plugin is served in-process (method+body native). Reversible:
-    call wbc/proxy/apply to point back at wbc."""
-    _access_project(pid, user)
-    inst = ctl.registry.get_instance(iid)
-    if inst.project_id != pid:
-        raise HTTPException(status_code=404, detail="instance not in project")
-    return ctl.router_apply_guest_proxy(iid, by=user.username)
-
-
-# --- guest HTTP outbound-poll rung (P3 §4.10) --------------------------------
-# The guest (or its observer) dials these OUTBOUND when it can only reach the host
-# outbound (a wedged vioser driver, an inbound-blocked guest). Token-authed, NOT the
-# authentik/proxy-secret path: the guest bakes its poll token (== agent_tcp_token) and
-# sends it on every request. The domain must be a live instance, so a stranger can't
-# drain/forge another VM's queue by guessing a domain name.
-def _poll_auth(domain: str, token: str) -> None:
-    secret = config.agent_tcp_token
-    if not secret:
-        raise HTTPException(status_code=403, detail="poll rung disabled (no agent token set)")
-    if not hmac.compare_digest(secret, token or ""):
-        raise HTTPException(status_code=401, detail="bad poll token")
-    if not any(i.domain_name == domain for i in ctl.registry.list_instances()):
-        raise HTTPException(status_code=404, detail="unknown domain")
-
-
-def _poll_auth_srcip(token: str) -> None:
-    """Auth for the source-IP poll routes: a shared token is OPTIONAL (the guest is on an
-    isolated per-project net and the host firewall only lets rvmc-p+ bridges reach the port,
-    so source IP is the identity). If a token IS configured, it must match."""
-    secret = config.agent_tcp_token
-    if secret and not hmac.compare_digest(secret, token or ""):
-        raise HTTPException(status_code=401, detail="bad poll token")
-
-
-def _poll_domain(request: Request) -> str:
-    domain = ctl.resolve_domain_by_ip(request.client.host if request.client else "")
-    if domain is None:
-        raise HTTPException(status_code=404, detail="unknown guest (source IP not mapped)")
-    return domain
-
-
-# NOTE: the literal `/agent/poll/*` routes MUST be registered BEFORE the `/agent/{domain}/*`
-# routes below — FastAPI matches in registration order, so if `{domain}` came first it would
-# capture the bakeable domain-less poll URL as domain="poll" and run _poll_auth (token
-# required) instead of _poll_auth_srcip (token optional), 403-ing every RVMC_AGENT_POLL=1
-# guest. Do not reorder. (Regression caught by a pre-bake poll-rescue wedge test, 2026-07-31.)
-@app.get("/agent/poll/next", operation_id="agent_poll_next_srcip", tags=["agent-poll"])
-def agent_poll_next_srcip(request: Request, token: str = "") -> Response:
-    """Guest poll (FIXED domain-less URL): the host resolves the polling guest's domain from
-    its SOURCE IP — the uniform outbound rung for a guest on an isolated per-project net (no
-    per-clone URL/token). Returns the next pending command or 204."""
-    _poll_auth_srcip(token)
-    cmd = ctl.poll_queue.next(_poll_domain(request))
-    if cmd is None:
-        return Response(status_code=204)
-    return JSONResponse(cmd)
-
-
-@app.post("/agent/poll/result", operation_id="agent_poll_result_srcip", tags=["agent-poll"])
-async def agent_poll_result_srcip(request: Request, token: str = "") -> dict:
-    """Guest poll: post a command's result (source-IP-identified guest)."""
-    _poll_auth_srcip(token)
-    domain = _poll_domain(request)
-    body = await request.json()
-    req_id = body.get("req_id")
-    if not req_id:
-        raise HTTPException(status_code=400, detail="missing req_id")
-    return {"accepted": ctl.poll_queue.put_result(domain, req_id, body.get("result"))}
-
-
-@app.get("/agent/{domain}/next", operation_id="agent_poll_next", tags=["agent-poll"])
-def agent_poll_next(domain: str, token: str = "") -> Response:
-    """Guest poll: the next pending command for this domain, or 204 No Content."""
-    _poll_auth(domain, token)
-    cmd = ctl.poll_queue.next(domain)
-    if cmd is None:
-        return Response(status_code=204)
-    return JSONResponse(cmd)
-
-
-@app.post("/agent/{domain}/result", operation_id="agent_poll_result", tags=["agent-poll"])
-async def agent_poll_result(domain: str, request: Request, token: str = "") -> dict:
-    """Guest poll: post a command's result back to the host queue (wakes the waiter)."""
-    _poll_auth(domain, token)
-    body = await request.json()
-    req_id = body.get("req_id")
-    if not req_id:
-        raise HTTPException(status_code=400, detail="missing req_id")
-    return {"accepted": ctl.poll_queue.put_result(domain, req_id, body.get("result"))}
-
-
-@app.post(
-    "/api/v1/projects/{pid}/instances/{iid}/wbc/proxy/clear",
-    operation_id="wbc_clear_guest_proxy",
-    tags=["workspace"],
-)
-def wbc_clear_guest_proxy(pid: str, iid: str, user: User = Depends(me)):
-    """Turn the guest's browser/system proxy back off (counterpart to apply)."""
-    _access_project(pid, user)
-    inst = ctl.registry.get_instance(iid)
-    if inst.project_id != pid:
-        raise HTTPException(status_code=404, detail="instance not in project")
-    return ctl.wbc_clear_guest_proxy(iid, by=user.username)
-
-
 @app.post(
     "/api/v1/projects/{pid}/instances/{iid}/wbc/ca/install",
     operation_id="wbc_install_guest_ca",
@@ -1771,9 +1656,10 @@ def wbc_clear_guest_proxy(pid: str, iid: str, user: User = Depends(me)):
 )
 def wbc_install_guest_ca(pid: str, iid: str, user: User = Depends(me)):
     """Install the project's MITM root CA into the guest's trust stores (Windows root
-    store + Firefox enterprise-roots) so https through the wbc proxy validates with no
-    cert warning. Normally done automatically on proxy-apply; this is the manual knob.
-    409 if wbc isn't enabled, the CA isn't generated yet, or the guest is unreachable."""
+    store + Firefox, Linux ca-certificates, Mac OS X System keychain) so https through
+    the host intercept validates with no cert warning. Done automatically on VM start;
+    this is the manual knob. 409 if the project runs no gateway, the CA isn't generated
+    yet, or the guest is unreachable."""
     _access_project(pid, user)
     inst = ctl.registry.get_instance(iid)
     if inst.project_id != pid:
@@ -2172,6 +2058,13 @@ def instance_capabilities(iid: str, user: User = Depends(me)):
     return ctl.capabilities_view(iid)
 
 
+@app.get("/api/v1/instances/{iid}/work", operation_id="work_status", tags=["instances"])
+def work_status(iid: str, user: User = Depends(me)):
+    """Latest cached work probe, including guest tasks/ports or current app/ticks."""
+    inst = _access_instance(iid, user)
+    return capabilities.REGISTRY["work_status"].fn(ctl, inst.project_id, user, instance_id=iid)
+
+
 @app.post("/api/v1/instances/{iid}/power", operation_id="power_instance", tags=["instances"])
 def power_instance(iid: str, body: PowerAction, user: User = Depends(me)):
     inst = _access_instance(iid, user)
@@ -2179,8 +2072,9 @@ def power_instance(iid: str, body: PowerAction, user: User = Depends(me)):
         user, ctl.registry.get_project(inst.project_id)
     ):
         raise HTTPException(status_code=403, detail="hard reset is project-admin only")
-    ctl.power_action(iid, body.action)
-    return ctl.instance_view(ctl.registry.get_instance(iid))
+    res = ctl.power_action(iid, body.action, force=body.force, by=user.username)
+    view = ctl.instance_view(ctl.registry.get_instance(iid))
+    return {**view, "stop": res} if res else view
 
 
 @app.post("/api/v1/instances/{iid}/qmp-backstop", operation_id="qmp_backstop", tags=["instances"])
@@ -2224,9 +2118,18 @@ class GuestRun(BaseModel):
 
 
 @app.get("/api/v1/instances/{iid}/guest", operation_id="guest_status", tags=["guest"])
-def guest_status(iid: str, user: User = Depends(me)):
+def guest_status(iid: str, probe: int = 0, user: User = Depends(me)):
+    """Layered agent status from the heartbeat store; ``?probe=1`` adds a live hello."""
     _access_instance(iid, user)
-    return ctl.guest_status(iid)
+    return ctl.guest_status(iid, probe=bool(probe))
+
+
+@app.get(
+    "/api/v1/instances/{iid}/guest/processes", operation_id="guest_process_list", tags=["guest"]
+)
+def guest_process_list(iid: str, user: User = Depends(me)):
+    _access_instance(iid, user)
+    return ctl.guest_call(iid, "list_processes").payload
 
 
 @app.post("/api/v1/instances/{iid}/guest/run", operation_id="guest_run", tags=["guest"])
@@ -2236,9 +2139,43 @@ def guest_run(iid: str, body: GuestRun, user: User = Depends(me)):
     # research/32: guest-run needs the in-guest agent (Mac OS 9 / agentless guests
     # return a clear 422 instead of an obscure transport error).
     ctl.require_cap(iid, Capability.AGENT)
+    timeout = exec_timeout(body.timeout)  # agent ceiling: max 290 s, larger is clamped
     return ctl.guest_call(
-        iid, "run_shell", _timeout=body.timeout + 5, command=body.command, timeout=body.timeout
-    )
+        iid,
+        "run_shell",
+        _timeout=timeout + GUEST_EXEC_MARGIN,
+        cmd=body.command,
+        timeout=timeout,
+    ).kv
+
+
+class GuestScript(BaseModel):
+    lang: str
+    code: str
+    timeout: int = 30
+
+
+@app.post("/api/v1/instances/{iid}/guest/script", operation_id="guest_script", tags=["guest"])
+def guest_script(iid: str, body: GuestScript, user: User = Depends(me)):
+    _admin_instance(iid, user)
+    ctl.require_cap(iid, Capability.AGENT)
+    return ctl.guest_call(
+        iid, "run_script", lang=body.lang, code=body.code, timeout=exec_timeout(body.timeout)
+    ).kv
+
+
+class GuestConformance(BaseModel):
+    scratch: str | None = None
+
+
+@app.post(
+    "/api/v1/instances/{iid}/guest/conformance", operation_id="guest_conformance", tags=["guest"]
+)
+def guest_conformance(iid: str, body: GuestConformance, user: User = Depends(me)):
+    from dataclasses import asdict
+
+    _admin_instance(iid, user)
+    return [asdict(check) for check in ctl.guest_conformance(iid, body.scratch)]
 
 
 @app.get(
@@ -2465,6 +2402,8 @@ class ToolPatch(BaseModel):
     verify_evidence: str | None = None
     # enrichment first-slice (research/65)
     category: str | None = None
+    family: str | None = None
+    slug: str | None = None
     tool_class: str | None = None
     vendor: str | None = None
     browser_integration: str | None = None
@@ -2945,8 +2884,9 @@ def scaffold_plugin(pid: str, body: PluginScaffoldBody, user: User = Depends(me)
 @app.post("/api/v1/projects/{pid}/plugins/bind", operation_id="bind_plugins", tags=["plugins"])
 def bind_plugins(pid: str, user: User = Depends(me)):
     """BIND: load/refresh the project's plugin(s) into the controller + serve them. The
-    missing step that makes an authored plugin live. Returns loaded ids + errors/tracebacks."""
-    _access_project(pid, user)
+    missing step that makes an authored plugin live. Returns loaded ids + errors/tracebacks.
+    Project-admin only: the plugin module runs inside the controller process."""
+    _admin_project(pid, user)
     return bind_project_plugins(pid)
 
 
@@ -3136,15 +3076,18 @@ def audio_status(iid: str, user: User = Depends(me)):
 
 class AudioCaptureBody(BaseModel):
     enable: bool = True
-    sound_model: str = "ich6"  # none | ac97 | ich6 | sb16 | es1370
+    # x86 only: ac97 (default, in-box on XP/2000; not on 98) | ich6 | sb16 (98) | es1370 | pcspk.
+    # Ignored on ppc/mac99 and q800 (onboard screamer / Apple Sound Chip).
+    sound_model: str | None = None
 
 
 @app.post("/api/v1/instances/{iid}/audio/capture", operation_id="set_audio_capture", tags=["media"])
 def set_audio_capture(
     iid: str, body: AudioCaptureBody = AudioCaptureBody(), user: User = Depends(me)
 ):
-    """Define the VM with a host-capturable PipeWire audiodev + sound card (project-admin;
-    applies on next boot). Needed before audio can be streamed to the browser."""
+    """Define the VM with a host-capturable audiodev playing into its PipeWire null sink
+    rvmc-<iid> (project-admin; applies on next boot). x86 also gets a sound card; ppc and
+    q800 use their onboard sound. Needed before audio can be streamed to the browser."""
     _admin_instance(iid, user)
     try:
         return ctl.set_audio_capture(
@@ -3342,234 +3285,11 @@ def _build_mcp(pid: str | None = None):
     return build_mcp(ctl, pid)
 
 
-def _legacy_inline_mcp():  # superseded by rvmc.mcp_tools.build_mcp; kept dormant
-    from mcp.server.fastmcp import FastMCP
+def mcp_asgi_app(srv):
+    """The mounted ASGI app for one MCP server — transport settings live in mcp_tools."""
+    from .mcp_tools import mcp_asgi_app as _build
 
-    m = FastMCP("rvmc", stateless_http=True)
-
-    def _result(resp: dict) -> dict:
-        """The ``result`` payload of a guest JSON-RPC response — what these MCP tools
-        return. ``guest_call`` is statically typed ``dict`` so ``.get`` widens to
-        ``dict | None``; the guest protocol always carries a dict result here."""
-        return resp.get("result")  # type: ignore[return-value]
-
-    @m.tool()
-    def list_catalog() -> list:
-        """List available base images."""
-        return [
-            {"id": b.id, "name": b.name, "os": b.os, "agent": b.agent} for b in ctl.catalog().bases
-        ]
-
-    @m.tool()
-    def list_instances(project: str = "") -> list:
-        """List VM instances (project='' = all you can see)."""
-        return ctl.list_instances(project or None)
-
-    @m.tool()
-    def start_vm(project: str, base: str) -> dict:
-        """Clone a base into a project and boot it."""
-        return ctl.instance_view(ctl.start_instance(project, base))
-
-    @m.tool()
-    def power_vm(instance_id: str, action: str) -> dict:
-        """Power action: start|stop|shutdown|restart|reset."""
-        ctl.power_action(instance_id, action)
-        return ctl.instance_view(ctl.registry.get_instance(instance_id))
-
-    @m.tool()
-    def create_snapshot(instance_id: str, name: str) -> dict:
-        ctl.snapshot_create(instance_id, name)
-        return {"created": name}
-
-    @m.tool()
-    def revert_snapshot(instance_id: str, name: str) -> dict:
-        ctl.snapshot_revert(instance_id, name)
-        return {"reverted": name}
-
-    @m.tool()
-    def capture_start(instance_id: str) -> dict:
-        """Start capturing a VM's network traffic."""
-        return ctl.capture_start(instance_id)
-
-    @m.tool()
-    def capture_recent(instance_id: str, count: int = 100) -> list:
-        """Read the latest captured packets."""
-        return ctl.capture_recent(instance_id, count)
-
-    @m.tool()
-    def capture_search(instance_id: str, display_filter: str, count: int = 200) -> list:
-        """Catch specific traffic via a tshark display filter (http, dns, ip.addr==…)."""
-        return ctl.monitor.search(instance_id, display_filter, count)
-
-    # --- capture_summary (research/31) ---
-    @m.tool()
-    def capture_summary(instance_id: str, max_items: int = 50) -> dict:
-        """Digest of the VM's captured traffic answering 'what does this artwork
-        try to reach?' — http/dns/tls_sni/other/conversations/counts. Cheap summary
-        of the existing capture; use capture_search to drill into raw packets."""
-        return ctl.capture_summary(instance_id, max_items)
-
-    # --- capture_transactions: properly-bound HTTP req<->resp ---
-    @m.tool()
-    def capture_transactions(instance_id: str, max_items: int = 200, bodies: bool = True) -> dict:
-        """Properly-bound HTTP transactions from the capture: each response paired
-        to its request via tshark's http.request_in link (correct under HTTP
-        keep-alive/pipelining, unlike a tcp.stream guess). Each transaction has
-        request {method,host,url,headers}, response {status,reason,content_type,
-        length,headers,body_preview} and an archive marker if the wbc proxy
-        served it. Use to see exactly what came back per request."""
-        return ctl.capture_transactions(instance_id, max_items, bodies)
-
-    @m.tool()
-    def send_key(instance_id: str, keys: str) -> dict:
-        """Send hypervisor keystrokes to the guest (space-separated KEY_* names),
-        e.g. 'KEY_ESC' or 'KEY_LEFTCTRL KEY_LEFTALT KEY_DELETE'. Dismiss dialogs etc."""
-        names = keys.split()
-        ctl.send_key(instance_id, names)
-        return {"sent": names}
-
-    @m.tool()
-    def screenshot(instance_id: str):
-        """A PNG screenshot of the VM screen (look at what the guest is showing)."""
-        from mcp.server.fastmcp import Image
-
-        return Image(data=ctl.screenshot(instance_id), format="png")
-
-    @m.tool()
-    def list_isos() -> list:
-        """List ISO images available to insert as a CD."""
-        return ctl.list_isos()
-
-    @m.tool()
-    def insert_cd(instance_id: str, iso: str) -> dict:
-        """Insert an ISO from the library into the VM's CD-ROM (e.g. virtio-win drivers)."""
-        ctl.insert_cd(instance_id, iso)
-        return {"inserted": iso}
-
-    @m.tool()
-    def eject_cd(instance_id: str) -> dict:
-        """Eject the VM's CD-ROM."""
-        ctl.eject_cd(instance_id)
-        return {"ejected": True}
-
-    # --- in-guest agentbox: operate INSIDE the guest (needs the baked-in agent) ---
-    @m.tool()
-    def guest_status(instance_id: str) -> dict:
-        """Is the in-guest agent reachable? + guest system info."""
-        return ctl.guest_status(instance_id)
-
-    @m.tool()
-    def guest_run(instance_id: str, command: str, timeout: int = 30) -> dict:
-        """Run a command inside the guest (cmd /c …) → stdout/stderr/exit. Windows/Linux
-        only; classic Mac OS 9 has no shell — use the guest_* tools / osa_script there.
-        Call instance_capabilities first to see this guest's agent_runtime."""
-        return _result(
-            ctl.guest_call(
-                instance_id, "run_shell", _timeout=timeout + 5, command=command, timeout=timeout
-            )
-        )
-
-    @m.tool()
-    def guest_python(instance_id: str, code: str, timeout: int = 60) -> dict:
-        """Run a Python script INSIDE the guest. THE INTERPRETER VERSION IS PER-OS — check
-        instance_capabilities -> agent_runtime BEFORE writing code:
-          • Windows XP/2000: CPython 3.4 (no f-strings/walrus). Batteries: ctypes, pefile,
-            lief, capstone, psutil, requests, pywin32/comtypes → drive DLLs, PE, COM, procs.
-          • Mac OS 9: MacPython 2.3.3 — STRICT Python 2.3 ONLY (no `X if C else Y`, no `with`,
-            no set/sorted/decorators, no stdlib json→use minijson, print is a statement).
-          • Win7/10/Linux: modern CPython, no legacy floor.
-        Writing 3.x idioms for the XP/Mac9 guests will SyntaxError in-guest."""
-        return _result(
-            ctl.guest_call(instance_id, "python", _timeout=timeout + 5, code=code, timeout=timeout)
-        )
-
-    @m.tool()
-    def guest_read_file(instance_id: str, path: str, binary: bool = False) -> dict:
-        """Read a file from inside the guest."""
-        return _result(ctl.guest_call(instance_id, "read_file", path=path, binary=binary))
-
-    @m.tool()
-    def guest_write_file(instance_id: str, path: str, content: str, base64: bool = False) -> dict:
-        """Write a file inside the guest (utf-8, or base64=true for binary)."""
-        return _result(
-            ctl.guest_call(instance_id, "write_file", path=path, content=content, base64=base64)
-        )
-
-    @m.tool()
-    def guest_list_dir(instance_id: str, path: str) -> dict:
-        """List a directory inside the guest."""
-        return _result(ctl.guest_call(instance_id, "list_dir", path=path))
-
-    @m.tool()
-    def guest_process_list(instance_id: str) -> dict:
-        """List processes running in the guest."""
-        return _result(ctl.guest_call(instance_id, "list_processes"))
-
-    @m.tool()
-    def guest_list_windows(instance_id: str) -> dict:
-        """List the guest's visible windows (title/hwnd/pid)."""
-        return _result(ctl.guest_call(instance_id, "list_windows"))
-
-    @m.tool()
-    def guest_window_action(instance_id: str, action: str, title: str = "") -> dict:
-        """Drive a guest window: activate|close|min|max|restore (match by title)."""
-        return _result(ctl.guest_call(instance_id, "window_action", action=action, title=title))
-
-    @m.tool()
-    def guest_send_keys(instance_id: str, keys: str, control: str = "") -> dict:
-        """Type into the guest (AutoIt Send syntax); control= to target a control without stealing focus."""
-        return _result(ctl.guest_call(instance_id, "send_keys", keys=keys, control=control))
-
-    @m.tool()
-    def guest_click(
-        instance_id: str, x: int = -1, y: int = -1, control: str = "", title: str = ""
-    ) -> dict:
-        """Click in the guest — screen coords, or a named control (title+control)."""
-        return _result(ctl.guest_call(instance_id, "click", x=x, y=y, control=control, title=title))
-
-    @m.tool()
-    def guest_reg_read(instance_id: str, key: str, name: str) -> dict:
-        """Read a registry value in the guest."""
-        return _result(ctl.guest_call(instance_id, "reg_read", key=key, name=name))
-
-    @m.tool()
-    def guest_reg_write(
-        instance_id: str, key: str, name: str, value: str, type: str = "REG_SZ"
-    ) -> dict:
-        """Write a registry value in the guest."""
-        return _result(
-            ctl.guest_call(instance_id, "reg_write", key=key, name=name, value=value, type=type)
-        )
-
-    @m.tool()
-    def guest_kill(instance_id: str, name: str = "", pid: int = -1) -> dict:
-        """Kill a guest process by name or pid."""
-        return _result(ctl.guest_call(instance_id, "kill_process", name=name, pid=pid))
-
-    @m.tool()
-    def guest_install_from_cd(
-        instance_id: str, installer: str = "", wizard_title: str = ""
-    ) -> dict:
-        """Run an installer from the mounted CD and walk its Next/Next/Finish dialogs (AutoIt)."""
-        return _result(
-            ctl.guest_call(
-                instance_id,
-                "install_from_cd",
-                _timeout=600,
-                installer=installer,
-                wizard_title=wizard_title,
-            )
-        )
-
-    @m.tool()
-    def guest_screenshot(instance_id: str):
-        """Screenshot from INSIDE the guest (GDI; sees layered windows the host capture may miss)."""
-        from mcp.server.fastmcp import Image
-
-        data, mime = ctl.guest_screenshot(instance_id)
-        return Image(data=data, format="bmp" if "bmp" in mime else "png")
-
-    return m
+    return _build(srv)
 
 
 class _McpGate:
@@ -3634,7 +3354,12 @@ class _McpGate:
             if not tok_ok and self.pid and (bearer or tok):
                 from .mcp_access_tokens import is_minted_token
 
-                for cand in (bearer, tok):
+                # auth.token_candidates is the ONE definition of "where a token may appear";
+                # the read-only scope check in mcp_tools resolves the same set, so the gate and
+                # the scope check can no longer disagree about which header counts.
+                for cand in auth.token_candidates(
+                    {k.decode(): v.decode() for k, v in scope.get("headers", [])}
+                ):
                     row = (
                         ctl.mcp_access_tokens.verify(cand, self.pid)
                         if is_minted_token(cand)
@@ -3696,7 +3421,7 @@ async def _start_mcp_session_manager(srv) -> None:
 def _mount_mcp(path: str, pid: str | None) -> None:
     """Mount an MCP endpoint at import time (session managers start in the lifespan)."""
     srv = _build_mcp(pid)
-    sub = srv.streamable_http_app()  # creates srv.session_manager
+    sub = mcp_asgi_app(srv)  # creates srv.session_manager
     _MCP_SERVERS.append(srv)
     _MCP_MOUNTED.add(pid or "")
     app.mount(path, _McpGate(sub, config.mcp_token, pid))
@@ -3718,7 +3443,7 @@ def _ensure_mcp_mount(pid: str) -> None:
         return
     try:
         srv = _build_mcp(pid)
-        sub = srv.streamable_http_app()
+        sub = mcp_asgi_app(srv)
         # The manager has to be running BEFORE the route is reachable, and this runs in
         # FastAPI's threadpool (sync handler), so hand the coroutine to the app's loop.
         asyncio.run_coroutine_threadsafe(_start_mcp_session_manager(srv), _MCP_LOOP).result(
@@ -3740,7 +3465,19 @@ def _ensure_mcp_mount(pid: str) -> None:
         logger.warning("runtime MCP mount for %s failed: %s", pid, e)
 
 
+#: The value shipped in config.py. A deployment that never overrides it would publish an MCP
+#: channel whose "secret" is public, so the mount refuses to come up instead: MCP is the tool
+#: surface that drives real VMs, and the identity a caller asserts through it is only as good as
+#: the gate in front. REST/OpenAPI stay available, so a half-configured box is still reachable
+#: and says why.
+_DEFAULT_MCP_TOKEN = "changeme-mcp-token"
+
 try:
+    if config.mcp_token == _DEFAULT_MCP_TOKEN:
+        raise RuntimeError(
+            "mcp_token is still the shipped default — set RVMC_MCP_TOKEN (or mcp_token in "
+            "rvmc.yaml) to a secret value; refusing to mount the MCP endpoints"
+        )
     # per-project endpoints FIRST (more specific prefix), global /mcp last.
     # OWUI registers one /mcp/<pid> per project, scoped to that project's group.
     _projects = ctl.list_projects()

@@ -1,11 +1,9 @@
-"""Virtio-serial-INDEPENDENT guest liveness oracle for the failover selector.
+"""Virtio-serial-INDEPENDENT guest liveness oracle (``visual_liveness`` / the reset path).
 
-The control-plane failover selector (:mod:`rvmc.transport_selector`) needs to tell a WEDGED
-CHANNEL ("primary transport hung, fail over") apart from a DEAD GUEST ("guest rebooting, don't
-fail over"). Today the only guest-alive oracle is qemu-ga ``guest-ping`` (``controller._guest_alive``
--> ``backend.guest_ping()``), which rides the SAME virtio-serial controller/driver as the vioser
-agent lane. So the exact wedge the P3 design targets — a virtio-serial driver wedge on win10/11 —
-ALSO wedges the oracle, and the selector then wrongly refuses to fail over.
+The controller needs to tell a WEDGED CHANNEL ("primary transport hung") apart from a DEAD
+GUEST ("guest rebooting"). qemu-ga ``guest-ping`` (``backend.guest_ping()``) rides the SAME
+virtio-serial controller/driver as the vioser agent lane, so a virtio-serial driver wedge on
+win10/11 ALSO wedges that oracle.
 
 This oracle deliberately avoids the virtio-serial path. It combines signals that a virtio-serial
 driver wedge cannot touch:

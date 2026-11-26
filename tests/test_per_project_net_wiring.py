@@ -43,14 +43,18 @@ def test_resolve_pid_prefers_destination_gateway(tmp_path, monkeypatch):
     )
     from rvmc.controller import ResearchController
 
+    ctl._is_local_front_door = ResearchController._is_local_front_door.__get__(ctl)
     resolve = ResearchController.resolve_pid.__get__(ctl)
 
     # destination gateway resolves strongly; source on the SAME project net is consistent
     assert resolve("10.177.0.99", "10.177.0.1") == "alpha"
     assert resolve("10.177.1.5", "10.177.1.1") == "beta"
-    # host/loopback source (not on any project net) reaching a project gateway is allowed
-    # (trusted local origin / testing) -- src_pid is None, no cross-check tripwire
+    # the HOST itself reaching a project gateway is allowed (loopback, and the transparent
+    # door relaying from the gateway address). Everything else that is on no project net --
+    # notably a guest on the legacy shared virbr0 -- now fails closed; see
+    # tests/test_sweep_front_door.py.
     assert resolve("127.0.0.1", "10.177.0.1") == "alpha"
+    assert resolve("192.168.122.44", "10.177.0.1") is None
     # dest not on any project subnet -> fall back to the source-IP resolver
     assert resolve("192.168.122.50", "192.168.122.1") == "source-ip-answer"
     # no dest at all -> source-IP fallback
@@ -69,6 +73,8 @@ def test_resolve_pid_cross_project_reach_fails_closed(tmp_path, monkeypatch):
     )
     from rvmc.controller import ResearchController
 
+    ctl._is_local_front_door = ResearchController._is_local_front_door.__get__(ctl)
+
     resolve = ResearchController.resolve_pid.__get__(ctl)
     # guest A's source IP hitting project B's gateway -> mismatch -> fail closed
     assert resolve("10.177.0.64", "10.177.1.1") is None
@@ -85,6 +91,7 @@ def test_wbc_gateway_hook_is_per_project(tmp_path, monkeypatch):
     wbc = object.__new__(WbcProxy)
     wbc.guest_gateway = "192.168.122.1"
     wbc.gateway_for = None
+    wbc.nets = None
     wbc.host_port_base = 28800
     wbc.host_port_span = 1000
     # default (isolation off): the single shared gateway
@@ -95,3 +102,21 @@ def test_wbc_gateway_hook_is_per_project(tmp_path, monkeypatch):
     assert wbc.guest_gateway_for("beta") == "10.177.1.1"
     # the guest proxy address the browser is pointed at follows the project gateway
     assert wbc.guest_proxy_addr("alpha").startswith("10.177.0.1:")
+
+
+def test_project_network_adds_vmctl_local_record(tmp_path, monkeypatch):
+    """A project net created after rvmc start must get its vmctl.local dns-host record
+    (webstore.ensure_dns only covers the nets active at start)."""
+    mgr = _mgr(tmp_path, monkeypatch)
+    calls: list[tuple] = []
+    ctl = types.SimpleNamespace(
+        libvirt_nets=mgr,
+        config=types.SimpleNamespace(libvirt_uri="qemu:///system"),
+        webstore=types.SimpleNamespace(
+            enabled=True, _ensure_dns_on=lambda *a: calls.append(a) or {"ok": True}
+        ),
+    )
+    from rvmc.controller import ResearchController
+
+    assert ResearchController._project_network(ctl, "alpha") == "rvmc-p0"
+    assert calls == [("qemu:///system", "rvmc-p0", "10.177.0.1")]

@@ -212,15 +212,24 @@ def _authentik_groups(email: str, username: str, cfg: RvmcConfig) -> list[str]:
     return groups
 
 
-def _bearer_from(h: dict) -> str:
+def token_candidates(headers: dict) -> list[str]:
+    """Every header a caller may present an MCP token in, in the order the gate tries them.
+
+    ONE definition, because the gate and the scope check disagreeing is a hole, not a detail:
+    ``_McpGate`` accepted a minted token from either header while the read-only scope check read
+    only ``Authorization``, so a read-only token in ``X-RVMC-MCP-Token`` passed the gate and then
+    escaped its own scope. Any new place that consumes a token uses this.
+    """
+    h = {k.lower(): v for k, v in headers.items()}
     authz = (h.get("authorization") or "").strip()
-    return authz[7:] if authz[:7].lower() == "bearer " else ""
+    bearer = authz[7:] if authz[:7].lower() == "bearer " else ""
+    return [t for t in (bearer, (h.get("x-rvmc-mcp-token") or "").strip()) if t]
 
 
 def bearer_token(headers: dict) -> str:
-    """The raw ``Authorization: Bearer …`` value (case-insensitive header lookup), or ""."""
-    h = {k.lower(): v for k, v in headers.items()}
-    return _bearer_from(h)
+    """The first token the request presents (``Authorization: Bearer …`` before
+    ``X-RVMC-MCP-Token``, same order as the gate), or ""."""
+    return next(iter(token_candidates(headers)), "")
 
 
 def user_from_api_token(token: str, cfg: RvmcConfig, pid: str) -> User | None:
@@ -276,36 +285,52 @@ def user_from_mcp(headers: dict, cfg: RvmcConfig, pid: str | None = None) -> Use
     # to the self-authenticating OWUI / minted-bearer-token paths below (which carry their own
     # proof). The OWUI + token branches are intentionally NOT gated by this secret.
     if username and _proxy_ok(h, cfg):  # verifiable Authentik outpost path — role from groups only
-        groups = [g.strip() for g in (groups_raw or "").split(",") if g.strip()]
+        # The outpost joins groups with "|" (same normalisation as current_user).
+        groups = [g.strip() for g in (groups_raw or "").replace("|", ",").split(",") if g.strip()]
         return User(username=username, groups=groups, role=role_for(groups, cfg))
 
     # OWUI server-to-server path (no Authentik header). Name is url-quoted by OWUI.
-    username = h.get("x-openwebui-user-name") or h.get("x-openwebui-user-email")
+    # The forwarded identity is honoured ONLY on OWUI's own channel credential, the shared
+    # MCP token (rvmc/owui.py registers every VMCTL_* connection with it). Any other gate
+    # credential (a project code-server's HMAC bearer, a minted rvmctl_ token) is held by
+    # researchers or artwork code, so their X-OpenWebUI-User-* headers would be a free
+    # identity swap. This lets the edge pass the headers on the bearer route (strip-ak-token):
+    # stripping them there is what made every OWUI tool call fail with "no caller identity".
+    owui_channel = bool(cfg.mcp_token) and any(
+        hmac.compare_digest(cfg.mcp_token.encode(), t.encode()) for t in token_candidates(h)
+    )
+    username = owui_channel and (h.get("x-openwebui-user-name") or h.get("x-openwebui-user-email"))
     if username:
         username = unquote(username)
-    groups_raw = h.get("x-openwebui-user-groups", "")
     if not username:
         # research/36: external coding-agent path. The channel was opened by a minted
         # per-project access token (`rvmctl_<pid>_<hex>` as Bearer) — no Authentik/OWUI
         # header. Resolve the stored username for this pid, then re-derive groups LIVE
         # from Authentik (same cache as the OWUI path) so require_project / _guard apply
         # identically and a token can only narrow, never exceed, the user's real access.
-        bearer = _bearer_from(h)
+        bearer = bearer_token(h)
         if pid and bearer:
             tok_user = user_from_api_token(bearer, cfg, pid)
             if tok_user:
                 return tok_user
         raise PermissionError("mcp: no caller identity")
-    groups = [g.strip() for g in (groups_raw or "").split(",") if g.strip()]
-    if not groups:
-        # OWUI forwards identity but NOT groups — resolve the caller's real groups from
-        # Authentik by email (preferred) / username. This is what gives a RESEARCHER access
-        # to their project's MCP tools (their proj-<pid> group is in Authentik, not OWUI).
-        email = unquote(h.get("x-openwebui-user-email", "") or "")
-        groups = _authentik_groups(email, username, cfg)
+    # OWUI forwards identity but NOT groups — resolve the caller's real groups from
+    # Authentik by email (preferred) / username. This is what gives a RESEARCHER access
+    # to their project's MCP tools (their proj-<pid> group is in Authentik, not OWUI).
+    # A forwarded groups header is never read: it would be a free role upgrade.
+    email = unquote(h.get("x-openwebui-user-email", "") or "")
+    groups = _authentik_groups(email, username, cfg)
     role = role_for(groups, cfg)
-    # Belt-and-braces: honor a forwarded OWUI admin even if the group lookup came up empty
-    # (its "admin" == our admin, sees all projects — mirrors the REST/UI rule).
-    if role == "researcher" and h.get("x-openwebui-user-role", "").strip().lower() == "admin":
+    # A forwarded OWUI admin is honoured ONLY behind the trusted hop. OWUI runs as a container
+    # and reaches us through Traefik, so a genuine forward carries X-RVMC-Proxy; a request that
+    # arrived directly on :8000 does not. Without this gate the header was a free role upgrade:
+    # anything past _McpGate (the shared token, a project code-server's own bearer, a minted
+    # token) could set two headers and become a GLOBAL admin — is_admin() opens every project,
+    # while the surrounding code only ever reasoned about the GROUPS being untrusted.
+    if (
+        role == "researcher"
+        and h.get("x-openwebui-user-role", "").strip().lower() == "admin"
+        and _proxy_ok(h, cfg)
+    ):
         role = "admin"
     return User(username=username, groups=groups, role=role)

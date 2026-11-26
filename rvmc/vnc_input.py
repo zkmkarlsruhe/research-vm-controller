@@ -38,7 +38,7 @@ class RfbPointer:
     concurrent viewers, so this never disturbs a human's noVNC session.
     """
 
-    def __init__(self, host: str, port: int, timeout: float = 8.0) -> None:
+    def __init__(self, host: str, port: int | str, timeout: float = 8.0) -> None:
         self.host = host
         self.port = port
         self.timeout = timeout
@@ -65,7 +65,16 @@ class RfbPointer:
         return buf
 
     def _connect(self) -> None:
-        s = socket.create_connection((self.host, self.port), timeout=self.timeout)
+        if self.host == "unix_socket":  # ("unix_socket", path): a q800 instance's vnc.sock
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.settimeout(self.timeout)
+            try:
+                s.connect(str(self.port))
+            except OSError:
+                s.close()
+                raise
+        else:
+            s = socket.create_connection((self.host, int(self.port)), timeout=self.timeout)
         s.settimeout(self.timeout)
         self._sock = s
         # ProtocolVersion: server sends "RFB 003.00N\n"; echo the same (cap at 3.8).
@@ -122,9 +131,29 @@ class RfbPointer:
     def close(self) -> None:
         if self._sock is not None:
             try:
+                self._finish()
                 self._sock.close()
             finally:
                 self._sock = None
+
+    def _finish(self, limit: float = 2.0) -> None:
+        """Half-close, then read until the server closes, before the socket is closed.
+
+        Closing with the requested framebuffer update still unread makes the kernel send
+        RST instead of FIN. qemu's VNC checks HUP/ERR before IN (``vnc_client_io``) and
+        then disconnects without reading what is left, so every PointerEvent its main
+        loop had not read yet was lost: on a busy Mac OS 9 guest whole clicks vanished.
+        After SHUT_WR qemu reads all our events, sees EOF and closes; draining its
+        output until then keeps our own close a clean FIN."""
+        assert self._sock is not None
+        try:
+            self._sock.shutdown(socket.SHUT_WR)
+            self._sock.settimeout(0.5)
+            deadline = time.monotonic() + limit
+            while time.monotonic() < deadline and self._sock.recv(65536):
+                pass
+        except OSError:
+            pass  # server already gone / timeout: nothing left to protect
 
     # -- pointer -----------------------------------------------------------
     def _pointer(self, x: int, y: int, mask: int) -> None:
@@ -155,31 +184,48 @@ class RfbPointer:
         time.sleep(settle)
         for _ in range(2 if double else 1):
             self._pointer(x, y, _BTN_LEFT)
-            time.sleep(settle)
+            # A single click holds the button long enough for guests that poll the mouse
+            # per frame (Director); a double click keeps short gaps or it becomes two clicks.
+            time.sleep(settle if double else _CLICK_HOLD_S)
             self._pointer(x, y, 0)
             time.sleep(settle)
 
 
+_CLICK_HOLD_S = 0.3
+
+
 def pointer_action(
     host: str,
-    port: int,
+    port: int | str,
     x: int,
     y: int,
     *,
     click: bool = False,
     double: bool = False,
     timeout: float = 8.0,
+    gain: float = 1.0,
 ) -> dict:
     """One-shot: connect, move (and optionally click) at (x, y), close.
+
+    ``gain`` is the guest's own scaling of the absolute pointer around the screen centre
+    (guest lands at c + gain*(p - c); Mac OS X Tiger 1.178): the sent point is divided
+    back so the guest lands on framebuffer pixel (x, y).
 
     Returns the framebuffer size actually seen (so a caller can sanity-check the target
     was in-bounds) plus what was done.
     """
     with RfbPointer(host, port, timeout=timeout) as p:
+        sx, sy = x, y
+        if gain != 1.0 and p.width and p.height:
+            cx, cy = p.width / 2, p.height / 2
+            sx, sy = round(cx + (x - cx) / gain), round(cy + (y - cy) / gain)
         if click or double:
-            p.click(x, y, double=double)
+            p.click(sx, sy, double=double)
             did = "double_click" if double else "click"
         else:
-            p.move(x, y)
+            p.move(sx, sy)
             did = "move"
-        return {"did": did, "x": x, "y": y, "fb_width": p.width, "fb_height": p.height}
+        res = {"did": did, "x": x, "y": y, "fb_width": p.width, "fb_height": p.height}
+        if (sx, sy) != (x, y):
+            res.update(sent_x=sx, sent_y=sy)
+        return res

@@ -1,6 +1,6 @@
 # Mac OS 9.2.2 install on VM rvmc-demo-6128a2
 
-Driven entirely via direct QMP through virsh on vmctl-lab (192.168.233.204),
+Driven entirely via direct QMP through virsh on the lab host,
 because the noVNC mouse is broken. See/Move/Click loop per task brief.
 
 ## Outcome (in order)

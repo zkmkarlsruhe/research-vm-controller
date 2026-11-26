@@ -8,6 +8,7 @@ replaces the weak source-IP scan.
 
 from __future__ import annotations
 
+import threading
 import types
 
 import pytest
@@ -92,3 +93,101 @@ def test_resolve_pid_by_destination_gateway(mgr):
     assert mgr.resolve_pid("10.177.1.50") == "beta"  # any addr on the subnet resolves
     assert mgr.resolve_pid("10.177.9.1") is None  # no project on that subnet
     assert mgr.gateway_to_pid() == {"10.177.0.1": 0, "10.177.1.1": 1}
+
+
+class FakeVirsh:
+    """Stateful fake ``virsh net-*``: net-define of a defined name fails like libvirt does.
+    net-define is slow, so unserialized callers all pass exists() before the first define lands."""
+
+    def __init__(self, preexisting_on_define: bool = False) -> None:
+        self.defined: set[str] = set()
+        self.active: set[str] = set()
+        self.defines = 0
+        self.preexisting_on_define = preexisting_on_define  # another process wins the race
+        self._lock = threading.Lock()
+
+    def __call__(self, *args, timeout=30.0, check=True):
+        import subprocess
+        import time
+
+        from vmctl_core.backends.base import BackendError
+
+        op, name = args[0], args[-1]
+        rc, out, err = 0, "", ""
+        if op == "net-info":
+            with self._lock:
+                if name in self.defined:
+                    out = f"Name: {name}\nActive: {'yes' if name in self.active else 'no'}\n"
+                else:
+                    rc, err = 1, f"error: failed to get network '{name}'"
+        elif op == "net-define":
+            net = "rvmc-p0"
+            time.sleep(0.05)
+            with self._lock:
+                self.defines += 1
+                if self.preexisting_on_define:
+                    self.defined.add(net)
+                if net in self.defined:
+                    rc, err = 1, f"error: operation failed: network '{net}' already exists"
+                else:
+                    self.defined.add(net)
+        elif op == "net-start":
+            with self._lock:
+                self.active.add(name)
+        if check and rc:
+            raise BackendError(f"virsh {' '.join(args)} failed: {err}")
+        return subprocess.CompletedProcess(args, rc, out, err)
+
+
+def _virsh_mgr(tmp_path, monkeypatch, fake):
+    from vmctl_core.project_net import LibvirtNetworks
+
+    monkeypatch.setattr(LibvirtNetworks, "_virsh", lambda self, *a, **kw: fake(*a, **kw))
+    monkeypatch.setattr(
+        LibvirtNetworks, "_define", lambda self, xml, name: self._virsh("net-define", name)
+    )
+    cfg = types.SimpleNamespace(state_dir=tmp_path, libvirt_uri="qemu:///system")
+    return LibvirtNetManager(cfg)
+
+
+def test_concurrent_first_ensure_defines_once(tmp_path, monkeypatch):
+    fake = FakeVirsh()
+    m = _virsh_mgr(tmp_path, monkeypatch, fake)
+    errors: list[Exception] = []
+
+    def run():
+        try:
+            m.ensure("alpha")
+        except Exception as e:  # pragma: no cover - the regression
+            errors.append(e)
+
+    ts = [threading.Thread(target=run) for _ in range(5)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    assert errors == []
+    assert fake.defines == 1
+    assert fake.active == {"rvmc-p0"}
+
+
+def test_already_exists_from_other_process_is_success(tmp_path, monkeypatch):
+    fake = FakeVirsh(preexisting_on_define=True)
+    m = _virsh_mgr(tmp_path, monkeypatch, fake)
+    assert m.ensure("alpha").name == "rvmc-p0"
+    assert fake.active == {"rvmc-p0"}
+
+
+def test_other_define_error_still_raises(tmp_path, monkeypatch):
+    from vmctl_core.backends.base import BackendError
+
+    fake = FakeVirsh()
+
+    def broken(*a, **kw):
+        if a[0] == "net-define":
+            raise BackendError("virsh net-define failed: error: XML error")
+        return fake(*a, **kw)
+
+    m = _virsh_mgr(tmp_path, monkeypatch, broken)
+    with pytest.raises(BackendError, match="XML error"):
+        m.ensure("alpha")

@@ -42,6 +42,7 @@ import { LogsCard } from "./LogsCard"; // === log viewer ===
 import { PointerPad } from "./PointerPad"; // relative pointer control (Mac OS 9 etc.)
 import { CaptureMonitor } from "../network/CaptureMonitor"; // === network monitor (research/31) ===
 import { HostOsBadge } from "./HostOsBadge"; // per-guest-OS profile badge
+import { AgentBadge } from "./AgentBadge"; // agent heartbeat: ok / slow / unreachable
 import { featureEnabled } from "./capabilities"; // capability → UI registry (single source of truth)
 import type { Instance, Resolutions, VncInfo } from "../model";
 
@@ -251,6 +252,7 @@ export function VmDetail() {
           </ActionIcon>
           <RenameControl iid={iid} name={i.name ?? null} />
           <Badge color={STATE_COLOR[i.state] ?? "blue"}>{i.state}</Badge>
+          <AgentBadge inst={i} />
           <Text size="sm" c="dimmed">
             base {i.base}
           </Text>

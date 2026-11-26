@@ -67,15 +67,14 @@ techniques:
     problem: >
       A born-digital work reaches out to a backend that no longer exists. Without a response it hangs,
       shows an error, or renders empty. The original DATA is only recoverable from an archive.
-    tools: [autopsy_report, capture_start, capture_summary, wbc_enable, wbc_apply_guest_proxy, wbc_install_guest_ca]
+    tools: [autopsy_report, capture_start, capture_summary, wbc_enable, wbc_install_guest_ca]
     steps:
       - {order: 1, action: identify, detail: "read `autopsy_report` network_endpoints + run the work with `capture_start`/`capture_summary` to see exactly which dead hosts it reaches at runtime"}
       - {order: 2, action: enable, detail: "`wbc_enable` the project's wayback-cache proxy, set to the work's era date"}
-      - {order: 3, action: point-guest, detail: "`wbc_apply_guest_proxy` so the guest's HTTP(S) goes through the archive proxy; `wbc_install_guest_ca` if it uses HTTPS (else cert errors)"}
+      - {order: 3, action: restart-guest, detail: "restart the VM: the host intercepts its :80/:443 into the archive proxy and installs the project CA on start (`wbc_install_guest_ca` reinstalls it on a running VM)"}
       - {order: 4, action: verify, detail: "re-run; `capture_summary` should now show 200s served from the archive instead of dead-host failures"}
     caveats:
       - {risk: "archive coverage is partial — a URL with no snapshot is still dead; note it as a restoration target"}
-      - {risk: "a raw-socket client that IGNORES the proxy won't be helped here → use raw-socket-transparent-intercept instead"}
     guidance: >
       This is the DEFAULT move for a dead backend when the work only needs *some* period-correct response.
       Confirm the real runtime endpoints from a live capture, not just the static report — works assemble
@@ -92,12 +91,12 @@ techniques:
       The work needs live data that is still published, but the endpoint changed underneath it: an
       http→https 301 the old client won't follow, a moved path, or a reformatted response its parser no
       longer matches. Archive replay is wrong here — the work wants CURRENT data, not a 2011 snapshot.
-    tools: [autopsy_report, capture_start, capture_summary, guest_write_file, guest_run, wbc_apply_guest_proxy]
+    tools: [autopsy_report, capture_start, capture_summary, guest_write_file, guest_run]
     steps:
       - {order: 1, action: lift-contract, detail: "from `autopsy_report` + a live `capture_summary`, extract the EXACT request the work makes (URL, path, query) and the EXACT response shape its parser expects (field labels, spacing, units) — the legacy contract"}
       - {order: 2, action: find-live-source, detail: "locate the modern feed that still carries the same data (a new URL, a machine-readable feed replacing a scraped page)"}
       - {order: 3, action: build-shim, detail: "stand up a tiny local server that fetches the live source and re-emits it in the LEGACY response format, byte-faithful enough that the work's parser matches (validate against the work's own regex/parse)"}
-      - {order: 4, action: redirect, detail: "point the guest at the shim for the original host — /etc/hosts (or DNS) → the shim's address, or route via the proxy; the work stays UNCHANGED"}
+      - {order: 4, action: redirect, detail: "point the guest at the shim for the original host — /etc/hosts (or DNS) → the shim's address, or claim the host with a plugin `backend_host` (the host capture already routes it to the project gateway); the work stays UNCHANGED"}
       - {order: 5, action: verify, detail: "run the work; confirm it now animates/updates from live data, and `capture_summary` shows it reaching the shim not the dead URL"}
     caveats:
       - {risk: "byte fidelity: fixed-width / positional parsers key on exact spacing & units — reproduce the legacy format precisely or values land wrong (feet vs metres, integer-only extraction)"}
@@ -116,24 +115,25 @@ techniques:
   - id: raw-socket-transparent-intercept
     name: Proxy-ignoring net client → transparent intercept
     aliases: [director getnettext, flash urlloader, winsock, ignores proxy, raw socket, no proxy setting]
-    when_to_use: a period net client makes raw socket calls that BYPASS the guest HTTP proxy setting (Director net Xtras, Flash URLLoader, Java applets, bare Winsock)
+    when_to_use: a period net client makes raw socket calls and never reads a system proxy setting (Director net Xtras, Flash URLLoader, Java applets, bare Winsock)
     problem: >
-      Setting the guest proxy does nothing because the client opens raw TCP:80 sockets directly and never
-      reads the system proxy — so dead-host-archive-replay can't catch its traffic.
+      The client does its own DNS lookup and opens raw TCP sockets to the resolved address. No guest proxy
+      setting would reach it — so rvmc sets none and captures on the host instead.
     tools: [autopsy_report, capture_start, capture_summary, wbc_enable]
     steps:
-      - {order: 1, action: confirm, detail: "capture shows outbound tcp:80 to a dead host even WITH the guest proxy applied → it's ignoring the proxy"}
-      - {order: 2, action: enable-wbc, detail: "`wbc_enable` so there's an archive forward-proxy to relay into"}
-      - {order: 3, action: transparent-redirect, detail: "engage the stack-level transparent HTTP intercept (rvmc/transparent.py): an iptables NAT PREROUTING DNAT per guest redirects outbound :80 to a listener that reconstructs the absolute URI and relays into the project's wbc proxy"}
+      - {order: 1, action: confirm, detail: "`capture_summary` shows the work's outbound requests; the host doors log every captured :80/:443 flow"}
+      - {order: 2, action: enable-wbc, detail: "`wbc_enable` so the project has an archive proxy; the host capture rules exist only while that proxy (or a plugin gateway) runs"}
+      - {order: 3, action: restart-guest, detail: "nothing to engage per guest: rvmc/transparent.py DNATs tcp :80 and :443 (to synthetic pool IPs) on the project bridge to its doors, and the DNS door answers every name with a stable IP from 198.18.0.0/15; the doors relay into the project's wbc"}
       - {order: 4, action: verify, detail: "re-run; capture shows the calls now resolve via the archive instead of dying at the dead host"}
     caveats:
-      - {risk: "HTTPS raw sockets can't be transparently rewritten without a cert the client trusts — this technique is for plain-http period clients"}
-      - {risk: "this is a stack/host-level networking change (iptables), not a per-guest proxy toggle"}
+      - {risk: "HTTPS needs the project CA in the guest (installed on start); a client that pins its own trust or cannot do TLS 1.0+ still fails the MITM leg"}
+      - {risk: "only tcp :80 and :443 are captured; other ports and q800 (SLiRP) guests are not"}
+      - {risk: "a hardcoded IP literal bypasses the DNS door: :80 still reaches the door (Host: names the site), :443 to a literal IP is not captured and fails"}
     guidance: >
-      Reach for this only after dead-host-archive-replay's guest proxy visibly fails to catch the traffic.
-      It targets the classic offenders — Director getNetText/gotoNetPage, Flash URLLoader, Java applets,
-      raw Winsock — that hardcode socket calls. It intercepts at the network layer beneath the client, so
-      the work needs no proxy awareness at all.
+      This is now the default path for every guest of a gateway project, not an opt-in. It targets the
+      classic offenders — Director getNetText/gotoNetPage, Flash URLLoader, Java applets, raw Winsock —
+      that hardcode socket calls. It intercepts at the network layer beneath the client, so the work needs
+      no proxy awareness at all.
 
   # ═══════════════════════════════════════════════════════════════════════ missing runtime / externals
   - id: supply-the-missing-runtime

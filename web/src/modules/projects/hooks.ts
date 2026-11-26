@@ -36,9 +36,8 @@ export interface WbcStatus {
   running: boolean;
   route: boolean;
   path: string;
-  proxy: string; // guest-reachable host:port (virbr0 gateway:hostport) for the browser proxy
+  proxy: string; // guest-reachable host:port of the project's wbc proxy
   stack_proxy?: string; // compose-DNS address (controller-side only; not guest-usable)
-  auto_proxy?: boolean; // auto-config the guest browser proxy on VM start
   https?: boolean; // MITM https with the trusted root CA
   ca_present?: boolean; // the MITM root CA has been generated (stack brought up)
   target_date?: string;
@@ -118,7 +117,8 @@ export interface WbcConfig {
   speed_user_override: boolean;
   access_mode: "open" | "allowlist";
   live_fallback: boolean;
-  auto_proxy: boolean; // auto-config the guest browser proxy when a VM starts
+  follow_redirects: boolean; // follow archive redirects server-side (period clients)
+  header_bar: boolean; // inject the proxy's top bar into served pages
   https: boolean; // MITM https with the trusted root CA
   warcs: WbcWarc[];
 }
@@ -170,7 +170,6 @@ export interface WbcGlobal {
   speed_user_override: boolean;
   access_mode: "open" | "allowlist";
   live_fallback: boolean;
-  auto_proxy: boolean; // stack-wide default for auto-configuring the guest proxy
   https: boolean; // stack-wide default for MITM https with the trusted CA
 }
 

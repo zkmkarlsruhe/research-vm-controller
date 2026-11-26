@@ -124,8 +124,11 @@ export interface AnalysisStatus {
   status: string; // none | queued | running | awaiting-confirmation | done | done-partial | failed
   job_id?: string;
   report_ready?: boolean;
+  pdf_ready?: boolean;
+  pdf_pending?: boolean; // record written, PDFs still being rendered by autopsy
   base_suggestion?: string;
   catalog_matches?: string[]; // catalog base ids matching autopsy's OS pick
+  catalog_note?: string; // set when no catalog base runs the pick
   awaiting_confirmation?: boolean;
   preflight?: PreflightInfo | null;
   remote?: Record<string, unknown>;
@@ -150,7 +153,9 @@ export const useAnalysisStatus = (pid: string) =>
     refetchInterval: (q) =>
       analysisRunning(q.state.data) || analysisAwaiting(q.state.data)
         ? 3000
-        : false,
+        : q.state.data?.pdf_pending
+          ? 10000
+          : false,
   });
 
 // autopsy's manifest.json (IntakeReport) — only the fields the UI renders; the
@@ -166,6 +171,12 @@ export interface AnalysisManifest {
   work_kind?: string;
   confidence?: string;
   entry_point?: AnalysisEntryPoint | null;
+  // set by `autopsy rerender`: deterministic parts rebuilt, narrative from the original run
+  rerender?: {
+    at: string;
+    code_version: string;
+    backup?: string | null;
+  } | null;
   structure?: {
     tree_summary?: string;
     formats?: { format: string; count: number; puid?: string | null }[];
@@ -225,6 +236,7 @@ export interface AnalysisReport {
   suggestions: AnalysisSuggestions;
   kb_docs: string[];
   catalog_matches?: string[];
+  catalog_note?: string;
 }
 
 export const useAnalysisReport = (pid: string, ready: boolean) =>

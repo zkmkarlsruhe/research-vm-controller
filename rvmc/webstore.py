@@ -14,8 +14,8 @@ The three moving parts (all idempotent, applied at API startup, best-effort):
   gets a plain close-delimited response.
 * **port 80** — legacy browsers + a bare hostname mean port 80, and a user
   service can't bind it. We apply an iptables nat REDIRECT (guest->gateway:80 ->
-  our high port) through the same ``sudo -n`` escalation the controller already
-  uses for docker (config.docker_cmd). Tradeoff vs CAP_NET_BIND_SERVICE is
+  our high port) through the controller's ``sudo -n`` escalation
+  (config.sudo_cmd). Tradeoff vs CAP_NET_BIND_SERVICE is
   documented in research/69 §3.
 * **DNS** — ``vmctl.local`` resolves inside guests because libvirt's dnsmasq is
   their DHCP-provided DNS: we add a ``<dns><host>`` record to the libvirt network
@@ -39,10 +39,12 @@ from __future__ import annotations
 import contextlib
 import logging
 import mimetypes
+import mmap
 import re
 import shlex
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -51,6 +53,7 @@ from collections.abc import Callable
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
@@ -77,18 +80,39 @@ def _section_root(drive, section: str) -> Path:
 
 
 def _sudo_prefix(config) -> list[str]:
-    """The controller's existing privilege-escalation prefix — docker_cmd is
-    '<sudo...> docker'; drop the trailing 'docker' (same trick as the qemu-log
-    tail in controller._tail_file)."""
-    parts = shlex.split(getattr(config, "docker_cmd", "docker"))
-    if parts and parts[-1] == "docker":
-        parts = parts[:-1]
-    return parts
+    """The controller's privilege-escalation prefix for root-only host calls
+    (iptables, root-owned log tails): config.sudo_cmd, independent of docker_cmd."""
+    return shlex.split(getattr(config, "sudo_cmd", "sudo -n"))
+
+
+# rvmc.transparent tags each project capture rule "<_TAG>:p:<pid>" (literal here: transparent
+# imports this module, so importing it back would be circular).
+_CAPTURE_TAG = "rvmc-wbc-transparent:"
+
+
+def _after_last_capture_rule(prefix: list[str]) -> int:
+    """1-based nat PREROUTING position just below the last transparent-capture DNAT (1 when
+    there is none, or when the chain can't be listed)."""
+    try:
+        p = subprocess.run(
+            [*prefix, "iptables", "-t", "nat", "-S", "PREROUTING"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except Exception:
+        return 1
+    rules = [ln for ln in (p.stdout or "").splitlines() if ln.startswith("-A ")]
+    last = max((i for i, ln in enumerate(rules, 1) if _CAPTURE_TAG in ln), default=0)
+    return last + 1
 
 
 # --- multipart/form-data (no cgi module; minimal, RFC1867 as IE5/NS4 send it) --
-def parse_multipart(content_type: str, body: bytes) -> dict[str, tuple[str, bytes]]:
-    """Parse a multipart/form-data body into {field: (filename, data)}.
+def multipart_file(content_type: str, body, field: str = "file") -> str:
+    """Isolate the ``field`` part of a multipart/form-data body held in a real (seekable,
+    mmap-able) binary file, IN PLACE: ``body`` is truncated at the part's last data byte and
+    left positioned at its first, so the caller streams the file on without ever holding it
+    in RAM. Returns the client filename.
 
     Deliberately tiny: legacy browsers emit the plain RFC1867 shape (one
     boundary, CRLF separators, quoted filename). Raises ValueError on anything
@@ -97,30 +121,41 @@ def parse_multipart(content_type: str, body: bytes) -> dict[str, tuple[str, byte
     if not m:
         raise ValueError("no multipart boundary")
     delim = b"--" + m.group(1).encode("latin-1")
-    fields: dict[str, tuple[str, bytes]] = {}
-    for seg in body.split(delim)[1:]:
-        if seg[:2] == b"--":  # closing delimiter
-            break
-        if seg[:2] == b"\r\n":
-            seg = seg[2:]
-        head, sep, data = seg.partition(b"\r\n\r\n")
-        if not sep:
-            continue
-        if data.endswith(b"\r\n"):
-            data = data[:-2]
-        headers = head.decode("latin-1", "replace")
-        cd = next(
-            (ln for ln in headers.split("\r\n") if ln.lower().startswith("content-disposition:")),
-            "",
-        )
-        name_m = re.search(r'name="([^"]*)"', cd)
-        if not name_m:
-            continue
-        file_m = re.search(r'filename="([^"]*)"', cd)
-        fields[name_m.group(1)] = (file_m.group(1) if file_m else "", data)
-    if not fields:
-        raise ValueError("no multipart parts")
-    return fields
+    body.flush()
+    with mmap.mmap(body.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+        pos = 0
+        while (pos := mm.find(delim, pos)) != -1:
+            pos += len(delim)
+            if mm[pos : pos + 2] == b"--":  # closing delimiter
+                break
+            head_end = mm.find(b"\r\n\r\n", pos)
+            if head_end == -1:
+                break
+            start = head_end + 4
+            end = mm.find(b"\r\n" + delim, start)
+            if end == -1:
+                raise ValueError("unterminated multipart part")
+            headers = mm[pos:head_end].decode("latin-1", "replace")
+            cd = next(
+                (
+                    ln
+                    for ln in headers.split("\r\n")
+                    if ln.lower().startswith("content-disposition:")
+                ),
+                "",
+            )
+            name_m = re.search(r'name="([^"]*)"', cd)
+            if name_m and name_m.group(1) == field:
+                file_m = re.search(r'filename="([^"]*)"', cd)
+                break
+            pos = end
+        else:
+            raise ValueError("no multipart parts")
+    if not (name_m and name_m.group(1) == field):
+        raise ValueError(f"no {field!r} part")
+    body.truncate(end)
+    body.seek(start)
+    return file_m.group(1) if file_m else ""
 
 
 def _client_filename(raw: str) -> str:
@@ -164,12 +199,12 @@ class IpProjectResolver:
         self._guest_ip = guest_ip
         self.ttl = float(ttl)
         self.min_refresh = float(min_refresh)
-        self._cache: dict[str, str] = {}
+        self._cache: dict[str, Any] = {}  # ip -> instance
         self._built_at = 0.0
         self._lock = threading.Lock()
 
     def _refresh(self) -> None:
-        table: dict[str, str] = {}
+        table: dict[str, Any] = {}
         try:
             instances = list(self._list_instances())
         except Exception as e:
@@ -181,11 +216,20 @@ class IpProjectResolver:
             except Exception:
                 ip = None
             if ip:
-                table[str(ip)] = inst.project_id
+                table[str(ip)] = inst
         self._cache = table
         self._built_at = time.monotonic()
 
     def resolve(self, ip: str) -> str | None:
+        inst = self._lookup(ip)
+        return inst.project_id if inst else None
+
+    def domain_for(self, ip: str) -> str | None:
+        """The libvirt domain behind a guest IP (the transparent intercept's identity)."""
+        inst = self._lookup(ip)
+        return inst.domain_name if inst else None
+
+    def _lookup(self, ip: str):
         with self._lock:
             now = time.monotonic()
             # Only trust a cached hit inside the (short) freshness window; past it,
@@ -277,19 +321,20 @@ class GuestWebStore:
             ctl.config,
             drive_for=ctl.drive,
             resolve_project=ctl.resolve_pid,
-            store_upload=lambda pid, fn, data: ctl.datalink.add(pid, fn, data, source="guest"),
+            store_upload=lambda pid, fn, f: ctl.datalink.add_stream(pid, fn, f, source="guest"),
             project_nets=_project_nets,
         )
 
     # --- fallback upload sink (stub-controller/tests; controller wires datalink)
-    def _default_store_upload(self, pid: str, filename: str, data: bytes) -> dict:
+    def _default_store_upload(self, pid: str, filename: str, fileobj) -> dict:
         from .uploads import sanitize_filename
 
         d = _section_root(self.drive_for(pid), "datalink")
         d.mkdir(parents=True, exist_ok=True)
         name = sanitize_filename(filename)
-        (d / name).write_bytes(data)
-        return {"name": name, "size": len(data), "source": "guest"}
+        with (d / name).open("wb") as out:
+            shutil.copyfileobj(fileobj, out)
+        return {"name": name, "size": (d / name).stat().st_size, "source": "guest"}
 
     # --- path resolution (traversal-safe) ---------------------------------
     def resolve(self, pid: str, raw_path: str) -> tuple[str, Path | None]:
@@ -452,38 +497,46 @@ class GuestWebStore:
         ``sudo -n`` prefix. Idempotent (-C before -A). On failure the store
         stays reachable on the high port (documented fallback).
 
-        Net-isolation: with per-project nets the redirect is scoped by INTERFACE
-        (``-i rvmc-p+``) instead of a single gateway IP, so :80 on ANY project bridge
-        reaches the store (which then resolves the project by destination gateway)."""
-        match = ["-i", "rvmc-p+"] if self.per_project else ["-d", self.bind_ip]
-        spec = [
-            "-p",
-            "tcp",
-            *match,
-            "--dport",
-            "80",
-            "-j",
-            "REDIRECT",
-            "--to-ports",
-            str(self.port),
-        ]
+        Net-isolation: with per-project nets the redirect matches any project bridge
+        (``-i rvmc-p+``) but only a destination that is a LOCAL address OF THAT BRIDGE,
+        i.e. the project's own gateway (``addrtype --limit-iface-in``). Since project nets
+        hand out the gateway as default route, a bare ``-i rvmc-p+`` also caught every
+        off-subnet :80 and an offline artwork drew the store's folder listing instead of a
+        connection failure; off-subnet :80 must hit the normal REJECT/timeout."""
+        match = (
+            ["-i", "rvmc-p+", "-m", "addrtype", "--dst-type", "LOCAL", "--limit-iface-in"]
+            if self.per_project
+            else ["-d", self.bind_ip]
+        )
+        tail = ["--dport", "80", "-j", "REDIRECT", "--to-ports", str(self.port)]
+        spec = ["-p", "tcp", *match, *tail]
+        # the pre-scope interface-only rule, removed on upgrade
+        legacy = ["-p", "tcp", "-i", "rvmc-p+", *tail] if self.per_project else None
         prefix = _sudo_prefix(self.cfg)
         try:
             # Delete any existing copy, then INSERT AT THE TOP of PREROUTING. docker inserts
             # `-m addrtype --dst-type LOCAL -j DOCKER` at position 1; since the gateway is a
             # LOCAL address, an APPENDED redirect sits after that jump and never fires. Placing
             # ours first (and re-placing it every start) makes bare http://<hostname>:80 work.
-            for _ in range(4):
-                d = subprocess.run(
-                    [*prefix, "iptables", "-t", "nat", "-D", "PREROUTING", *spec],
-                    capture_output=True,
-                    text=True,
-                    timeout=10,
-                )
-                if d.returncode != 0:
-                    break
+            for stale in (spec, legacy) if legacy else (spec,):
+                for _ in range(4):
+                    d = subprocess.run(
+                        [*prefix, "iptables", "-t", "nat", "-D", "PREROUTING", *stale],
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
+                    if d.returncode != 0:
+                        break
+            # ...but BELOW every project transparent-capture rule. Both rules match a
+            # guest's :80 and the first match wins; inserting at 1 made the order depend on
+            # which was added last, so an rvmc restart put the store in front of a running
+            # capture and a Director work drew the store's folder listing instead of its
+            # archived page (2026-10-12). Capture always inserts at 1, so placing
+            # the store after the last capture rule keeps capture first in every sequence.
+            pos = _after_last_capture_rule(prefix)
             add = subprocess.run(
-                [*prefix, "iptables", "-t", "nat", "-I", "PREROUTING", "1", *spec],
+                [*prefix, "iptables", "-t", "nat", "-I", "PREROUTING", str(pos), *spec],
                 capture_output=True,
                 text=True,
                 timeout=10,
@@ -716,20 +769,25 @@ def _make_handler(store: GuestWebStore):
                 return self._simple(
                     413, "413 Too Large", f"upload exceeds {_human(store.max_upload)}"
                 )
-            body = self.rfile.read(length)
-            try:
-                fields = parse_multipart(self.headers.get("Content-Type", ""), body)
-            except ValueError as e:
-                return self._simple(400, "400 Bad Request", f"bad form data: {e}")
-            filename, data = fields.get("file", ("", b""))
-            filename = _client_filename(filename)
-            if not filename:
-                return self._simple(400, "400 Bad Request", "no file selected")
-            try:
-                rec = store.store_upload(pid, filename, data)
-            except Exception as e:
-                logger.warning("webstore upload failed (%s): %s", pid, e)
-                return self._simple(500, "500 Error", "could not store the file")
+            # Spool the body to disk, never RAM: guests are untrusted and the server is
+            # threaded, so N concurrent max-size uploads must not cost N x max_upload RAM.
+            with tempfile.TemporaryFile() as body:
+                remaining = length
+                while remaining > 0 and (chunk := self.rfile.read(min(remaining, 1 << 20))):
+                    body.write(chunk)
+                    remaining -= len(chunk)
+                try:
+                    filename = multipart_file(self.headers.get("Content-Type", ""), body)
+                except ValueError as e:
+                    return self._simple(400, "400 Bad Request", f"bad form data: {e}")
+                filename = _client_filename(filename)
+                if not filename:
+                    return self._simple(400, "400 Bad Request", "no file selected")
+                try:
+                    rec = store.store_upload(pid, filename, body)
+                except Exception as e:
+                    logger.warning("webstore upload failed (%s): %s", pid, e)
+                    return self._simple(500, "500 Error", "could not store the file")
             name = rec.get("name", filename)
             self._html(
                 200,
@@ -737,7 +795,7 @@ def _make_handler(store: GuestWebStore):
                     "upload stored",
                     (
                         "<h1>upload stored</h1>"
-                        f"<p><b>{_esc(name)}</b> ({_human(len(data))}) is now in "
+                        f"<p><b>{_esc(name)}</b> ({_human(rec.get('size', 0))}) is now in "
                         '<a href="/datalink/">datalink/</a> on the host.</p>'
                         '<p><a href="/">back to the file store</a></p>'
                     ),

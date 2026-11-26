@@ -31,6 +31,7 @@ import contextlib
 import shutil
 import signal
 import subprocess
+import tempfile
 import threading
 import time
 from collections.abc import Callable
@@ -461,10 +462,13 @@ class AudioStreamer:
             return
         if not ffmpeg_path():
             raise RuntimeError("ffmpeg not found on host (apt install ffmpeg)")
+        # stderr to a file, never an unread PIPE: a long-running stream's warnings would
+        # fill the 64 KiB pipe buffer and freeze ffmpeg (and the browser audio) for good.
+        self._err = tempfile.TemporaryFile()  # noqa: SIM115 — lives as long as ffmpeg
         self._proc = subprocess.Popen(
             self._build_cmd(),
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=self._err,
             bufsize=0,
         )
         self._thread = threading.Thread(target=self._pump, daemon=True)
@@ -484,12 +488,11 @@ class AudioStreamer:
                     with contextlib.suppress(Exception):
                         q.put_nowait(chunk)
         finally:
-            if proc.stderr:
-                err = proc.stderr.read()
-                if err and proc.poll() not in (0, None):
-                    self._last_error = (
-                        err.decode(errors="replace").strip().splitlines()[-1:][0] if err else None
-                    )
+            err_f = getattr(self, "_err", None)
+            if err_f is not None and proc.wait() not in (0, None):
+                err_f.seek(0)
+                lines = err_f.read().decode(errors="replace").strip().splitlines()
+                self._last_error = lines[-1] if lines else None
 
     def subscribe(self, q) -> None:
         with self._lock:

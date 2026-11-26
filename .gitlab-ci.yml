@@ -10,6 +10,8 @@ python:
   image: $CI_REGISTRY/dockerhub-cache/library/python:3.14
   before_script:
     - pip install --no-cache-dir --quiet poetry==2.4.1
+    # Promotion tests build qcow2 chains; iteration reports compare real PNG fixtures.
+    - apt-get update -qq && apt-get install -y -qq --no-install-recommends qemu-utils ffmpeg > /dev/null
     # rvmc's pyproject has a sibling path-dep on ../vmctl-core — clone it next to the checkout.
     - git clone -q "https://gitlab-ci-token:${CI_JOB_TOKEN}@git.zkm.de/MuTech/conservation/vmctl/vmctl-core.git" "$CI_PROJECT_DIR/../vmctl-core"
   script:
@@ -47,7 +49,7 @@ web:
 # .post stage (runs last, only on prior-stage success). Needs SUPERPROJECT_TRIGGER_TOKEN.
 update-superproject:
   stage: .post
-  image: curlimages/curl:latest
+  image: curlimages/curl:latest@sha256:a134550be58ab783810e613ae96fd253c38f7bdd16d9bf9be350700c7a29ac06
   rules:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
   script:

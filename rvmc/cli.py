@@ -35,8 +35,10 @@ def build_parser() -> argparse.ArgumentParser:
     start.add_argument("--base", required=True)
     ls = vsub.add_parser("list", help="list instances")
     ls.add_argument("--project", default=None)
-    for action in ("stop", "destroy"):
-        vsub.add_parser(action, help=f"{action} an instance").add_argument("instance")
+    stop = vsub.add_parser("stop", help="shut an instance down cleanly (hard off after a timeout)")
+    stop.add_argument("instance")
+    stop.add_argument("--force", action="store_true", help="power off at once, no clean shutdown")
+    vsub.add_parser("destroy", help="destroy an instance").add_argument("instance")
     snap = vsub.add_parser("snapshot", help="snapshot operations")
     ssub = snap.add_subparsers(dest="snap", metavar="<action>")
     for action in ("create", "revert"):
@@ -142,8 +144,8 @@ def main(argv: list[str] | None = None) -> int:
             elif args.sub == "list":
                 _print_instances(ctl.list_instances(args.project))
             elif args.sub == "stop":
-                ctl.stop_instance(args.instance)
-                print(f"stopped {args.instance}")
+                res = ctl.stop_instance(args.instance, force=args.force, by="cli")
+                print(f"stopped {args.instance} ({res['path']}, {res['seconds']}s)")
             elif args.sub == "destroy":
                 ctl.destroy_instance(args.instance)
                 print(f"destroyed {args.instance} (overlay + domain removed)")

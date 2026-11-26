@@ -5,6 +5,7 @@ Exercised on a light fake controller (the real one is too heavy for a unit test)
 import json
 from types import SimpleNamespace
 
+from vmctl_core.agentwire import Reply
 from vmctl_core.drive import ArtworkDrive
 
 from rvmc.controller import ResearchController
@@ -17,9 +18,9 @@ def _inst(pid="aw1", base="winxp-sp3"):
 def test_verify_running_extracts_signals_and_endpoint_diff():
     fake = SimpleNamespace(
         registry=SimpleNamespace(get_instance=lambda iid: _inst()),
-        guest_call=lambda iid, tool, **k: {
-            "result": [{"name": "PLAY.exe"}, {"name": "explorer.exe"}]
-        },
+        guest_call=lambda iid, tool, **k: Reply(
+            {}, "rows", [{"name": "PLAY.exe"}, {"name": "explorer.exe"}]
+        ),
         capture_summary=lambda iid, n=50: {
             "http": [{"host": "www.example.ac.jp"}],
             "dns": [{"name": "images.google.com"}],
@@ -184,6 +185,7 @@ def test_verify_running_paint_uncertain_does_not_fake_aliveness():
     out = ResearchController.verify_running(fake, "vm1")
     assert out["rendering"]["verdict"] == "uncertain"
     assert out["looks_alive"] is False
+    assert out["run_id"] is None  # fake has no drive: run not persisted, verify still succeeds
 
 
 def test_visual_liveness_uses_mac9_aware_screenshot_not_backend():

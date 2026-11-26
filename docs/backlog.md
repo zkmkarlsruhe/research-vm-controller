@@ -154,7 +154,8 @@ in-guest channel beyond a single lane on modern Windows."
 - [ ] Root-cause fix so multi-lane re-enables (design doc):
   - [ ] heartbeat + automatic primary/fallback transport per OS class
   - [ ] TCP-`:9009`-over-isolated-e1000-mgmt-NIC fallback (survives the virtio-serial wedge)
-  - [ ] guest-initiated HTTP outbound-poll command-queue rung
+  - [x] ~~guest-initiated HTTP outbound-poll command-queue rung~~ built 2026-07-31, removed
+    2026-10-31 (never enabled in operation; rvmc routes, queue and guest client deleted)
   - [ ] independent in-guest observer/watchdog with restart authority
   - [ ] agent self-wedge hardening — split reader from a bounded per-call-timed worker pool; add
     timeouts to `reg_write` / `screenshot` / AutoIt (`rvmc_agent.py:363,370,105-127`); request-id dedup LRU

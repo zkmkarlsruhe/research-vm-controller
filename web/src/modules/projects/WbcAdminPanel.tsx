@@ -110,18 +110,8 @@ export function WbcAdminPanel() {
         mb="sm"
       />
       <Switch
-        label="Auto-configure guest browser proxy on VM start"
-        description="When a VM boots in a wbc-enabled project, point its browser proxy at the project's wbc automatically. New projects inherit this; per-project tab can override."
-        checked={view.auto_proxy ?? true}
-        disabled={global.isLoading}
-        onChange={(e) =>
-          setForm((f) => ({ ...f, auto_proxy: e.currentTarget.checked }))
-        }
-        mb="sm"
-      />
-      <Switch
         label="HTTPS via trusted MITM CA"
-        description="Terminate TLS at the proxy with a per-stack root CA the guest is made to trust, so https artworks resolve through the archive with no cert warning. New projects inherit this; per-project tab can override. The CA is installed into the guest when the proxy is applied."
+        description="Terminate TLS at the proxy with a per-stack root CA the guest is made to trust, so https artworks resolve through the archive with no cert warning. New projects inherit this; per-project tab can override. The CA is installed into the guest when it starts."
         checked={view.https ?? true}
         disabled={global.isLoading}
         onChange={(e) =>

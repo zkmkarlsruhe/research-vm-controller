@@ -71,9 +71,39 @@ def test_delete_project_removes_project_when_destroys_succeed(ctl, monkeypatch):
         controller_mod, "client_from_config", lambda *_a, **_k: MagicMock(), raising=False
     )
 
+    ctl.registry.create_project("q")
+    tok = ctl.mcp_access_tokens.mint("p", "marc")["token"]
+    keep = ctl.mcp_access_tokens.mint("q", "marc")["token"]
     out = ctl.delete_project("p")
     assert out["deleted"] == "p"
     assert "p" not in ctl.registry.projects
+    # its API tokens go with it (a re-created "p" must not inherit them); others stay
+    assert out["revoked_tokens"] == 1
+    assert ctl.mcp_access_tokens.verify(tok, "p") is None
+    assert ctl.mcp_access_tokens.verify(keep, "q") is not None
+
+
+def test_orphan_tokens_of_deleted_projects_purged_on_start(ctl):
+    """Tokens left by deletes before revoke-on-delete existed are unreachable through the
+    API (revoke needs the project, 404) — the controller drops them at start."""
+    ctl.mcp_access_tokens.mint("gone", "marc")
+    live = ctl.mcp_access_tokens.mint("p", "marc")["token"]
+    c2 = ResearchController()
+    assert c2.mcp_access_tokens.list("gone") == []
+    assert c2.mcp_access_tokens.verify(live, "p") is not None
+
+
+def test_orphan_wbc_configs_of_deleted_projects_pruned_on_start(ctl):
+    """wbc.json entries left by deletes before delete_project forgot them are dropped at start
+    (audited); live projects keep their config."""
+    import json
+
+    ctl.wbc._put_config("gone", {"enabled": False})
+    ctl.wbc._put_config("p", {"enabled": True, "warcs": ["w"]})
+    c2 = ResearchController()
+    assert json.loads(c2.wbc.state_file.read_text()) == {"p": {"enabled": True, "warcs": ["w"]}}
+    log = (c2.wbc.state_dir / "audit.log").read_text()
+    assert '"action": "wbc_config_pruned"' in log and '"projects": ["gone"]' in log
 
 
 # --- start_instance: rollback a started-but-unregistered domain --------------------------------
@@ -84,9 +114,15 @@ def test_start_instance_rolls_back_started_domain_on_register_failure(ctl, monke
     monkeypatch.setattr(ctl, "backend", lambda domain: be)
     # isolation is on by default: neutralise the per-project libvirt-net creation (no virsh
     # in CI) — this test exercises the domain rollback, not net lifecycle.
-    monkeypatch.setattr(ctl.libvirt_nets, "ensure", lambda pid: SimpleNamespace(name="rvmc-p0"))
+    monkeypatch.setattr(
+        ctl.libvirt_nets,
+        "ensure",
+        lambda pid: SimpleNamespace(name="rvmc-p0", gateway="10.177.0.1"),
+    )
+    monkeypatch.setattr(ctl.webstore, "_ensure_dns_on", lambda *a: {"ok": True})
     base = MagicMock()
     base.hw.agent_channel = False
+    base.hw.backend, base.hw.arch = "", "x86_64"  # a libvirt base (not the q800 process backend)
     monkeypatch.setattr(ctl, "catalog", lambda: MagicMock(get=lambda b: base))
     monkeypatch.setattr(ctl, "agent_sock_path", lambda d: str(d) + ".sock")
     monkeypatch.setattr(

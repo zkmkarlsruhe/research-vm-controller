@@ -12,6 +12,7 @@ import {
 import { notifications } from "@mantine/notifications";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 
+import { catalogGroups } from "./catalog";
 import { post } from "../../lib/api";
 import { useProjects } from "../projects/ProjectsPanel";
 import { InstanceCard } from "./InstanceCard";
@@ -55,10 +56,7 @@ export function InstancesPanel() {
           <Select
             label="Base image"
             placeholder="pick a base"
-            data={(catalog.data ?? []).map((b) => ({
-              value: b.id,
-              label: `${b.id} (${b.os})`,
-            }))}
+            data={catalogGroups(catalog.data ?? [])}
             value={base}
             onChange={setBase}
             style={{ minWidth: 220 }}

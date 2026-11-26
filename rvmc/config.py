@@ -12,9 +12,9 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 # This repo's root (research-vm-controller/). The real conservation plugins are NOT
 # kept in this core repo — they live in ONE external folder, each its own git-tracked
 # repo, discovered by scanning for per-plugin manifest.yaml. For local dev that folder
-# defaults to the sibling `plugins/` next to this repo; deploy overrides RVMC_PLUGINS_DIR.
+# defaults to the sibling `rvmc-plugins/` next to this repo; deploy overrides RVMC_PLUGINS_DIR.
 _REPO_ROOT = Path(__file__).resolve().parents[1]
-_DEFAULT_PLUGINS_HOME = _REPO_ROOT.parent / "plugins"
+_DEFAULT_PLUGINS_HOME = _REPO_ROOT.parent / "rvmc-plugins"
 
 
 class RvmcConfig(BaseSettings):
@@ -24,9 +24,12 @@ class RvmcConfig(BaseSettings):
     state_dir: Path = Field(default=Path(".rvmc"))
     # catalog of base images (paths inside resolve relative to this file's dir)
     catalog_path: Path = Field(default=Path("bases/catalog.yaml"))
+    # extra catalogs for per-artwork bases, kept out of git: every *.yaml here is loaded after
+    # catalog_path (absolute paths only). Empty = none. Deploy sets RVMC_WORK_CATALOG_DIR.
+    work_catalog_dir: Path | None = None
     # global plugin registry: the ONE external folder of real conservation plugins (each
     # its own git repo), kept OUT of this core repo. `plugin new` scaffolds here too.
-    # Override with RVMC_PLUGINS_DIR (deploy mounts the folder); default = sibling plugins/.
+    # Override with RVMC_PLUGINS_DIR (deploy mounts the folder); default = sibling rvmc-plugins/.
     plugins_dir: Path = Field(default=_DEFAULT_PLUGINS_HOME)
     # per-artwork drives (research/68) — one dir per artwork holding the original
     # files + helpers + every stage's output. Empty = <state_dir>/drives.
@@ -66,20 +69,7 @@ class RvmcConfig(BaseSettings):
     # disposable + re-created on their next start). Set RVMC_PER_PROJECT_NET=0 to opt out.
     per_project_net: bool = True
 
-    # --- legacy-TCP guest-agent tier (win2000/win98/irix) ----------------------
-    # Bases that declare an in-guest agent but NO virtio-serial transport
-    # (BaseImage.agent=true, hw.agent_channel=false, hw.virtio_serial=false) run the
-    # agent TCP-only. The controller fronts each such instance with a per-instance
-    # tcp_helper (rvmc.tcp_helper) that binds the SAME host AF_UNIX socket the vioser
-    # path uses and forwards NDJSON to the guest's TCP port, so guest_call stays
-    # byte-identical (lane routing / per-lane locking / .0 fallback all apply).
-    agent_tcp_port: int = 9009  # guest TCP port the legacy agent listens on
-    # Optional shared secret injected by the helper and enforced by the guest agent
-    # over TCP only (defense-in-depth for the guest NIC; vioser/unix stay no-auth).
-    # Empty => no enforcement (backward-compatible with the existing goldens). The
-    # SAME value must be baked into the guest agent's autostart (env RVMC_AGENT_TOKEN
-    # or `--token`). RVMC_AGENT_TCP_TOKEN overrides.
-    agent_tcp_token: str = ""
+    agent_tcp_port: int = 9009
 
     # web server (Phase 2)
     api_host: str = "127.0.0.1"
@@ -183,7 +173,12 @@ class RvmcConfig(BaseSettings):
     traefik_container: str = "vmctl-traefik-1"
     traefik_dynamic_dir: str = "deploy/traefik/dynamic"  # where the spawner writes routes
     spawner_work_dir: str = ""  # default: <state_dir>/projects
-    docker_cmd: str = "sudo -n docker"  # how the controller invokes docker
+    # how the controller invokes docker. Plain `docker`: the service user is in the docker
+    # group, and only then does a pull use its ~/.docker/config.json (registry logins such as
+    # harbor.zkm.de); `sudo -n docker` would read root's config instead.
+    docker_cmd: str = "docker"
+    # privilege-escalation prefix for the root-only host calls (iptables, root-owned log tails)
+    sudo_cmd: str = "sudo -n"
     # docker-cleanup janitor (research/59): skip per-project containers younger than
     # this many minutes (a spawn still settling / a just-created project in another
     # lane). Env: RVMC_JANITOR_MIN_AGE_MIN.
@@ -200,19 +195,20 @@ class RvmcConfig(BaseSettings):
     # unset the spawner routes autocomplete through OWUI too (single key, both models
     # proven on the box); set a per-project LiteLLM virtual key for direct/attributed
     # autocomplete (research/28 §4). llm_url defaults to https://llm.<domain>/v1.
-    llm_url: str = ""  # e.g. https://llm.vmctl.zkm.de/v1
+    llm_url: str = ""  # e.g. https://llm.example.org/v1
     llm_key: str = ""  # per-project LiteLLM virtual key (optional)
     code_ai_chat_model: str = "zkm/gwdg-qwen"  # chat/edit/apply role
     code_ai_autocomplete_model: str = "zkm/gwdg-qwen-coder"  # autocomplete role (coder model)
     code_ai_owui_panel: bool = True  # add an OWUI webview panel (shared history)
 
     # per-project wayback-cache-proxy (wbc) — enableable feature, research/24 §5.2.
-    # OFF by default per project; enabling renders+ups marc's self-hosted
-    # wayback-cache-proxy (https://x/coding/01-zkm/wayback-cache-proxy) + a redis
-    # cache, one stack per project. The image is built from that repo at deploy
-    # ("docker build -t wayback-cache-proxy:latest ./proxy"). The guest browser
-    # points its HTTP(S) proxy at wbc-project_<pid>:<wbc_port> on the stack network.
-    wbc_image: str = "wayback-cache-proxy:latest"  # built from the wbc repo at deploy
+    # OFF by default per project; enabling renders+ups the self-hosted
+    # wayback-cache-proxy + a redis
+    # cache, one stack per project. The image comes from that repo's CI on main
+    # (git.zkm.de MuTech/infra/utilities/wayback-cache-proxy, Harbor, revision label =
+    # commit), pinned as <calver>@sha256 so a host never runs a hand-built local tag;
+    # Renovate bumps the pin (customManagers in renovate.json).
+    wbc_image: str = "harbor.zkm.de/mutech/wayback-cache-proxy:2026.10.19.124@sha256:903eef741bfee0ba2b8f6efa6b610d58d31766ff5738fa4a4f5c01364e0250a7"
     wbc_redis_image: str = "redis:7-alpine"  # per-project cache backend
     wbc_pywb_image: str = "webrecorder/pywb:latest"  # serves the project's WARC files
     wbc_port: int = 8888  # proxy + admin/landing UI port
@@ -243,69 +239,50 @@ class RvmcConfig(BaseSettings):
     wbc_guest_gateway: str = "192.168.122.1"  # virbr0 gateway the guest can reach
     wbc_host_port_base: int = 28800  # per-project published proxy ports start here
     wbc_host_port_span: int = 1000  # …and wrap within this many ports
-    # Auto-config the guest's browser proxy when a VM starts in a wbc-enabled project
-    # (and on wbc-enable for already-running VMs). Per-project opt-out lives in the
-    # wbc config ("auto_proxy"); this is the stack-wide default it inherits.
-    wbc_auto_proxy: bool = True
-    # Hosts the guest should reach DIRECTLY (proxy bypass): localhost + the host/stack.
-    wbc_proxy_bypass: str = "localhost;127.0.0.1;192.168.122.1;<local>"
-    # Transparent intercept (rvmc.transparent): redirect a guest's raw-socket tcp :80 to
-    # the project's wbc proxy for period clients that IGNORE the WinINET proxy (Director
-    # net Xtras, Flash, Java). The stack-wide listener + its INPUT ACCEPT are set up at
-    # API start when this is on; the per-instance DNAT is installed on proxy-apply only
-    # when the project's wbc "transparent" flag is set (default off, inherited from
-    # wbc_transparent below).
+    # Transparent intercept (rvmc.transparent): capture every guest's tcp :80 + DNS at the
+    # host firewall for each project that needs its gateway (wbc.gateway_needed) and relay
+    # it to that project's wbc/router — no guest proxy setting involved. The stack-wide
+    # listener + its INPUT ACCEPT are set up at API start (wbc_transparent_* below).
     # Front-door router (P2): the in-process HTTP proxy the guest points at INSTEAD of wbc for a
     # router-flipped project (plugin rung-0 served in-process, wbc demoted to a fetch rung). Runs
-    # alongside wbc; a project is flipped by pointing its guest proxy at this port.
+    # alongside wbc; the transparent :80 door relays to it when router_primary is on.
     router_gateway_enable: bool = True
     router_gateway_port: int = (
         28080  # gateway:port the router listens on (distinct from wbc/transparent)
     )
-    # PRIMARY egress: when true, a started guest's proxy is pointed at the router (the L0-plugin →
-    # L1-proxy ladder) instead of wbc directly — wbc becomes a fetch rung the router calls. Off keeps
-    # the guest on wbc (additive coexistence during cutover). The transparent raw-socket :80 door also
-    # follows this flag: it relays to the router (passing the pid it knows via a trusted X-RVMC-Pid
-    # header the single-listener router keys on) instead of wbc, so raw-socket clients ride the same
-    # ladder. :443-SNI is the one remaining door (needs project-CA leaf minting).
+    # PRIMARY egress: when true, the transparent :80 door relays to the router (the L0-plugin →
+    # L1-proxy ladder; passing the pid it knows via a trusted X-RVMC-Pid header the single-listener
+    # router keys on) instead of wbc directly — wbc becomes a fetch rung the router calls.
     router_primary: bool = False
-    # P3 dual pipeline: run a per-instance health poller that flips guest_call to the
-    # control-NIC TCP fallback when the vioser primary wedges on a still-alive guest
-    # (qemu-ga oracle). Default OFF — enable only once goldens carry a control NIC (rebake),
-    # so the box isn't probing every VM's vioser lane meanwhile.
-    health_poll_enable: bool = False
-    health_poll_interval: float = 5.0
-    # guest_call mutation-safe retry: on a TRANSPORT failure, re-issue with the same stable
-    # client_req_id (agent dedups a completed-but-lost mutation; reads are idempotent). Reads
-    # retry on any transport failure; mutations only when the guest was definitely not reached.
+    # VA1 retries reuse the same request id, including mutations.
     guest_call_max_attempts: int = 2
+    # power stop/restart: seconds to wait for the guest's own clean shutdown before the hard
+    # power-off fallback (RVMC_GRACEFUL_STOP_TIMEOUT). Per-OS overrides: Win98 halt timeout.
+    graceful_stop_timeout: float = 90.0
+    # agent heartbeat: every N seconds one raw ``ping`` to each running instance's agent
+    # (guest_status reads the result instead of probing itself). 0 = off.
+    agent_heartbeat_interval: float = 10.0
+    # consecutive missed pings before guest_status / the instance view call an agent
+    # unreachable; 1..N-1 misses read as "slow" (one slow ping on an emulated Mac is no outage)
+    agent_unreachable_misses: int = 3
     guest_call_retry_backoff: float = 0.25
-    # Outbound poll rung as the LAST-RESORT guest_call fallback (the guest dials out via
-    # /agent/<domain>/next|result, surviving a wedged inbound channel). Default OFF — needs a
-    # guest running the poll client (env RVMC_AGENT_POLL_URL/_TOKEN, delivered by a rebake).
-    poll_rung_fallback_enable: bool = False
-    # The mac9 tier sits on the shared libvirt NAT bridge (not an isolated rvmc-p net), so the
-    # poll input-accept must also open :api_port on this bridge for mac9's outbound poll rung.
+    # The mac9 tier sits on the shared libvirt NAT bridge (not an isolated rvmc-p net).
     mac9_net_bridge: str = "virbr0"
     wbc_transparent_enable: bool = True  # run the stack-wide transparent listener
-    wbc_transparent: bool = False  # stack-wide default for the per-project "transparent" flag
     wbc_transparent_port: int = 28700  # gateway port the DNAT redirects raw :80 to
     wbc_transparent_ports: list[str] = ["80"]  # guest dports the DNAT catches
     wbc_transparent_connect_timeout: float = 20.0  # upstream (wbc proxy) connect timeout
-    # --- guest Firefox hardening for archived content (HSTS + own proxy) -------
-    # Firefox keeps its OWN proxy + NSS/HSTS state, separate from WinINET. For
-    # period archived sites this bites in two ways:
-    #   1) HSTS — the cached SiteSecurityServiceState.txt PLUS the compiled-in
-    #      preload list force https on hundreds of domains AND refuse cert
-    #      overrides/downgrades, so MITM'd archived https (even with a trusted
-    #      root CA) errors out. Conservation owns the VM and serves period
-    #      content, so HSTS enforcement should be OFF in the guest browser.
-    #   2) Proxy — FF only honours WinINET via network.proxy.type=5 ("use system
-    #      settings"); pointing FF's OWN proxy (type=1) at the wbc address is more
-    #      robust across FF builds.
-    # All three are applied through the same AutoConfig (mozilla.cfg) + per-profile
-    # user.js path the CA-install work already uses, when a VM gets the wbc proxy.
-    wbc_guest_firefox_proxy: bool = True  # set FF's own HTTP/SSL proxy (type=1) at the wbc addr
+    # :443 door: tcp :443 to the synthetic DNS pool (198.18.0.0/15) lands here; the hostname
+    # comes from the pool IP / the ClientHello SNI and is CONNECTed through the project's wbc
+    wbc_transparent_tls_port: int = 28701
+    wbc_transparent_tls_idle_timeout: float = 300.0  # splice: close after this long w/o bytes
+    # --- guest Firefox hardening for archived content (HSTS + TLS) -------------
+    # Firefox keeps its OWN NSS/HSTS state. HSTS — the cached
+    # SiteSecurityServiceState.txt PLUS the compiled-in preload list — forces https on
+    # hundreds of domains AND refuses cert overrides/downgrades, so MITM'd archived https
+    # (even with a trusted root CA) errors out. Conservation owns the VM and serves period
+    # content, so HSTS enforcement is OFF in the guest browser. Applied through the
+    # AutoConfig (mozilla.cfg) + per-profile user.js when the CA is installed.
     wbc_guest_disable_hsts: bool = True  # disable HSTS preload + wipe cached HSTS state
     wbc_guest_relax_tls: bool = (
         True  # allow old TLS + don't block mixed/active content (period pages)
@@ -328,7 +305,7 @@ class RvmcConfig(BaseSettings):
     webstore_hostname: str = "vmctl.local"  # dnsmasq dns-host record on the libvirt net
     webstore_bind_ip: str = "192.168.122.1"  # virbr0 gateway (same as wbc_guest_gateway)
     # The server binds this HIGH port (a user service can't bind :80); an idempotent
-    # iptables nat REDIRECT (applied at startup via the docker_cmd sudo prefix) maps
+    # iptables nat REDIRECT (applied at startup via the sudo_cmd prefix) maps
     # gateway:80 -> this port so bare `http://vmctl.local/` works in legacy browsers.
     webstore_port: int = 18080
     webstore_redirect_port80: bool = True  # apply the :80 REDIRECT at startup
@@ -343,8 +320,8 @@ class RvmcConfig(BaseSettings):
     # disk (never fully buffered) and enforced as it flows. Aligns with the webstore
     # upload cap; kept as its own knob so the API and the legacy web store tune apart.
     files_max_mb: int = 512
-    # Payload (pre-base64) per agent read_file/write_file RPC when a transfer loops over
-    # chunks — keeps each single-line JSON-RPC frame well under any guest ceiling.
+    # Raw bytes per agent read_file/write_file call when a transfer loops over
+    # chunks, further bounded by the negotiated VA1 max_frame.
     # Capped at 128 KiB because the virtio-serial (vioser) lane wedges on a reply that
     # overflows the host port buffer: a 128 KiB payload → ~174 KiB base64 reply transfers
     # cleanly, but ≥256 KiB stalls the WriteFile and desyncs the connect-per-RPC lane

@@ -101,7 +101,71 @@ def test_register_refreshes_token_and_scopes(tmp_path, schema):
     assert len(demo) == 1  # replaced, not duplicated
     assert demo[0]["key"] == "realtoken123"  # stale 'changeme' token refreshed
     assert demo[0]["url"] == "https://app.vmctl.org/mcp/demo/"
-    assert demo[0]["access_control"]["read"]["group_ids"] == ["g1"]
+    # OWUI >= 0.12 format: config.access_grants (has_connection_access ignores access_control)
+    assert demo[0]["config"]["access_grants"] == [
+        {"principal_type": "group", "principal_id": "g1", "permission": "read"}
+    ]
+    assert "access_control" not in demo[0]
+    assert demo[0]["config"]["enable"] is True
+
+
+_OWUI_GROUP_COLS = (
+    "id TEXT PRIMARY KEY, user_id TEXT, name TEXT, description TEXT, data JSON, meta JSON, "
+    "permissions JSON, created_at BIGINT, updated_at BIGINT, parent_group_id TEXT"
+)
+
+
+def _seed_no_group(db_path: str) -> None:
+    """OWUI 0.12 kv schema with the real group table and NO proj-<pid> group yet
+    (OIDC group creation is off, so nothing creates it on login)."""
+    c = sqlite3.connect(db_path)
+    c.execute(f'CREATE TABLE "group" ({_OWUI_GROUP_COLS})')
+    c.execute("CREATE TABLE user (id TEXT, role TEXT, created_at BIGINT)")
+    c.execute("INSERT INTO user VALUES ('u-user', 'user', 1), ('u-admin', 'admin', 2)")
+    c.execute("CREATE TABLE config (key TEXT PRIMARY KEY, value TEXT, updated_at TEXT)")
+    c.commit()
+    c.close()
+
+
+def test_register_creates_missing_project_group_and_grants_it(tmp_path):
+    db = str(tmp_path / "webui.db")
+    _seed_no_group(db)
+    out = _run(db, _render("demo", "https://app.vmctl.org/mcp/demo/", True))
+    assert "group-created" in out and "UNSCOPED" not in out
+
+    c = sqlite3.connect(db)
+    rows = c.execute('SELECT id, name, user_id, data FROM "group"').fetchall()
+    c.close()
+    assert len(rows) == 1
+    gid, name, owner, data = rows[0]
+    assert name == "proj-demo"
+    assert owner == "u-admin"
+    assert json.loads(data) == {"config": {}}
+
+    (demo,) = _connections(db, "kv")
+    assert demo["config"]["access_grants"] == [
+        {"principal_type": "group", "principal_id": gid, "permission": "read"}
+    ]
+
+
+def test_reregister_reuses_group(tmp_path):
+    db = str(tmp_path / "webui.db")
+    _seed_no_group(db)
+    _run(db, _render("demo", "https://app.vmctl.org/mcp/demo/", True))
+    out = _run(db, _render("demo", "https://app.vmctl.org/mcp/demo/", True))
+    assert "group-created" not in out
+    c = sqlite3.connect(db)
+    assert c.execute('SELECT count(*) FROM "group"').fetchone()[0] == 1
+    c.close()
+
+
+def test_unregister_does_not_create_group(tmp_path):
+    db = str(tmp_path / "webui.db")
+    _seed_no_group(db)
+    _run(db, _render("demo", "", False))
+    c = sqlite3.connect(db)
+    assert c.execute('SELECT count(*) FROM "group"').fetchone()[0] == 0
+    c.close()
 
 
 def test_kv_preserves_unrelated_connections(tmp_path):

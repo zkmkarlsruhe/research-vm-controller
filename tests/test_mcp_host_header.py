@@ -10,7 +10,7 @@ and the model narrated tool calls as prose instead of running them.
 import anyio
 import httpx
 
-from rvmc.mcp_tools import build_mcp
+from rvmc.mcp_tools import build_mcp, mcp_asgi_app
 
 INIT = {
     "jsonrpc": "2.0",
@@ -25,7 +25,9 @@ INIT = {
 
 
 def _initialize(host: str) -> int:
-    app = build_mcp(ctl=None, pid=None).streamable_http_app()
+    # through the SAME builder production mounts, so the transport settings under test
+    # (mount-root path, stateless, Host check off) are the ones that actually ship
+    app = mcp_asgi_app(build_mcp(ctl=None, pid=None))
 
     async def go() -> int:
         async with (

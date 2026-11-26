@@ -14,39 +14,78 @@ NB: no `from __future__ import annotations` — it stringifies annotations and b
 FastMCP tool introspection (issubclass on a str).
 """
 
+import functools
+import logging
+
 from . import capabilities
+
+log = logging.getLogger(__name__)
+
+
+def _surface_errors(fn):
+    """mcp 2.x reports any exception that is not a ToolError as only `Error executing tool <name>`
+    (the cause stays in the server log), so a guest timeout or a deliberate ValueError hint ("call
+    list_instances first") reached the model as a bare failure. Re-raise as ToolError with the
+    cause; the SDK prefixes the tool name."""
+    from mcp.server.mcpserver.exceptions import ToolError
+    from mcp.shared.exceptions import MCPError
+
+    @functools.wraps(fn)
+    def wrapped(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except (ToolError, MCPError):
+            raise
+        except Exception as e:
+            log.warning("mcp tool %s failed", fn.__name__, exc_info=True)
+            raise ToolError(f"{type(e).__name__}: {e}" if str(e) else type(e).__name__) from e
+
+    return wrapped
+
+
+def mcp_asgi_app(srv):
+    """The mounted ASGI app for ``srv``, with rvmc's transport settings.
+
+    mcp 2.x moved the transport knobs off the constructor onto this call, so they live in ONE
+    place here rather than at each mount site.
+
+    ``streamable_http_path="/"`` makes the endpoint the mount root (``/mcp`` or ``/mcp/<pid>``),
+    not ``/mcp/<pid>/mcp``. ``stateless_http`` because every caller (OWUI, the per-project
+    code-servers, external agents) opens a fresh session per request.
+
+    The Host check stays OFF, and that is deliberate. The SDK enables DNS-rebinding protection
+    for a default localhost host — which a server MOUNTED into another ASGI app always looks
+    like — and then froze a localhost-only Host allowlist, so every request arriving through
+    Traefik (Host: app.<domain>) was rejected with `421 Misdirected Request`, silently, INSIDE
+    the tool channel: OWUI got no tools and the model narrated tool calls as prose instead of
+    running them. An allowlist would be whack-a-mole (legitimate callers arrive under several
+    Hosts) and the check guards a threat this mount does not have: `_McpGate` demands a
+    bearer/minted token or the Traefik-injected proxy secret, and with no CORS middleware a
+    cross-origin POST needs a preflight that nothing here answers.
+    """
+    from mcp.server.transport_security import TransportSecuritySettings
+
+    return srv.streamable_http_app(
+        streamable_http_path="/",
+        stateless_http=True,
+        transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+    )
 
 
 def build_mcp(ctl, pid: str | None = None):
-    from mcp.server.fastmcp import Context, FastMCP
-    from mcp.server.transport_security import TransportSecuritySettings
+    from mcp.server.mcpserver import Context, MCPServer
+    from mcp.types import ToolAnnotations
 
     from . import auth
 
-    # The SDK's DNS-rebinding protection auto-enables when FastMCP's `host` is the default
-    # 127.0.0.1 — which it is here, because this server is MOUNTED into rvmc's FastAPI app and
-    # never binds a socket of its own. It then froze a localhost-only Host allowlist, so every
-    # request arriving through Traefik (Host: app.<domain>) was rejected with `421 Misdirected
-    # Request` — silently, INSIDE the tool channel: OWUI got no tools and the model answered by
-    # narrating tool calls as prose instead of running them.
-    #
-    # Turn the Host check off explicitly rather than chasing an allowlist: legitimate callers
-    # arrive under several Hosts (OWUI via the public origin, the per-project code-servers, and
-    # external MCP agents on the tailnet), and a missed one fails exactly this invisibly again.
-    # The check is browser-DNS-rebinding defence for a localhost dev server, which this is not:
-    # `_McpGate` demands a bearer/minted token or the Traefik-injected proxy secret, and the app
-    # registers no CORS middleware — a cross-origin POST needs a preflight (JSON content-type +
-    # the MCP Accept header are both non-simple) that has nothing to answer it, so no browser can
-    # reach this mount with ambient credentials in the first place.
-    #
-    # streamable_http_path="/" so the endpoint is the mount root (/mcp or /mcp/<pid>),
-    # not /mcp/<pid>/mcp.
-    m = FastMCP(
-        f"rvmc-{pid}" if pid else "rvmc",
-        stateless_http=True,
-        streamable_http_path="/",
-        transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
-    )
+    # mcp 2.x: FastMCP is MCPServer, and the transport settings moved to streamable_http_app
+    # (see mcp_asgi_app, which every mount goes through).
+    class _Server(MCPServer):
+        def tool(self, *args, **kwargs):
+            register = super().tool(*args, **kwargs)
+            return lambda fn: register(_surface_errors(fn))
+
+    m = _Server(f"rvmc-{pid}" if pid else "rvmc", instructions=capabilities.UNTRUSTED_CONTENT_RULE)
 
     def _check(instance_id: str) -> str:
         """Validate the VM exists (and is in this project, for a per-project endpoint).
@@ -67,10 +106,10 @@ def build_mcp(ctl, pid: str | None = None):
         headers = dict(req.headers) if req is not None else {}
         return auth.user_from_mcp(headers, ctl.config, pid=pid)
 
-    def _bearer(ctx: Context) -> str:
+    def _token_candidates(ctx: Context) -> list[str]:
+        """The tokens this request presents — resolved by the SAME rule the gate uses."""
         req = getattr(ctx.request_context, "request", None)
-        authz = (dict(req.headers).get("authorization", "") if req is not None else "").strip()
-        return authz[7:] if authz[:7].lower() == "bearer " else ""
+        return auth.token_candidates(dict(req.headers) if req is not None else {})
 
     def _deny_read_only(ctx: Context) -> None:
         """research/36 §5: a token minted with the `read-only` scope may not call a
@@ -78,15 +117,16 @@ def build_mcp(ctl, pid: str | None = None):
         are unaffected (is_read_only returns False for them)."""
         if pid is None:
             return
-        tok = _bearer(ctx)
-        if tok and ctl.mcp_access_tokens.is_read_only(tok, pid):
-            raise ValueError("this access token is read-only; mutating tools are not permitted")
+        for tok in _token_candidates(ctx):
+            if ctl.mcp_access_tokens.is_read_only(tok, pid):
+                raise ValueError("this access token is read-only; mutating tools are not permitted")
 
-    def _guard(ctx: Context, instance_id: str, admin: bool = False):
+    def _guard(ctx: Context, instance_id: str, admin: bool = False, *, mutates: bool = True):
         """RBAC for an instance-scoped tool: caller must see the project; admin=True
-        additionally requires admin/owner (settings/hard-reset-grade ops). Every _guard
-        call is a mutating op in this surface, so it also enforces the read-only scope."""
-        _deny_read_only(ctx)
+        additionally requires admin/owner (settings/hard-reset-grade ops). Mutating calls
+        also enforce the read-only scope."""
+        if mutates:
+            _deny_read_only(ctx)
         _check(instance_id)
         user = _user(ctx)
         inst = ctl.registry.get_instance(instance_id)
@@ -166,12 +206,14 @@ def build_mcp(ctl, pid: str | None = None):
         )
 
     @m.tool()
-    def power_vm(instance_id: str, action: str, ctx: Context) -> dict:
-        """Power action: start|stop|shutdown|restart|reset."""
+    def power_vm(instance_id: str, action: str, ctx: Context, force: bool = False) -> dict:
+        """Power action: start|stop|shutdown|restart|reset. stop/restart shut the guest OS down
+        cleanly first (bounded wait, then hard power-off; result in "stop": {path, seconds});
+        force=true powers off at once (unsaved guest writes are lost)."""
         # hard ops (force-restart / reset) are admin/owner, mirroring REST
         iid = _guard(ctx, instance_id, admin=action in ("reset", "restart"))
         return capabilities.REGISTRY["power_vm"].fn(
-            ctl, pid, _user(ctx), instance_id=iid, action=action
+            ctl, pid, _user(ctx), instance_id=iid, action=action, force=force
         )
 
     # --- snapshots / capture ---
@@ -272,12 +314,21 @@ def build_mcp(ctl, pid: str | None = None):
         iid = _guard(ctx, instance_id)
         return capabilities.REGISTRY["eject_cd"].fn(ctl, pid, _user(ctx), instance_id=iid)
 
+    @m.tool(annotations=ToolAnnotations(read_only_hint=True))
+    def work_status(instance_id: str, ctx: Context) -> dict:
+        """Latest cached work probe: liveness, Amiga tasks/ports or Mac current app/ticks."""
+        iid = _guard(ctx, instance_id, mutates=False)
+        return capabilities.REGISTRY["work_status"].fn(ctl, pid, _user(ctx), instance_id=iid)
+
     # --- in-guest agentbox: operate INSIDE the guest (needs the baked-in agent) ---
     @m.tool()
-    def guest_status(instance_id: str, ctx: Context) -> dict:
-        """Is the in-guest agent reachable? + guest system info."""
+    def guest_status(instance_id: str, ctx: Context, probe: bool = False) -> dict:
+        """Is the in-guest agent reachable? (heartbeat, channel, VM state); probe=true adds
+        live hello metadata."""
         iid = _guard(ctx, instance_id)
-        return capabilities.REGISTRY["guest_status"].fn(ctl, pid, _user(ctx), instance_id=iid)
+        return capabilities.REGISTRY["guest_status"].fn(
+            ctl, pid, _user(ctx), instance_id=iid, probe=probe
+        )
 
     @m.tool()
     def guest_run(instance_id: str, command: str, ctx: Context, timeout: int = 30) -> dict:
@@ -316,7 +367,7 @@ def build_mcp(ctl, pid: str | None = None):
         )
 
     @m.tool()
-    def guest_list_dir(instance_id: str, path: str, ctx: Context) -> dict:
+    def guest_list_dir(instance_id: str, path: str, ctx: Context) -> list[dict]:
         """List a directory inside the guest."""
         iid = _guard(ctx, instance_id)
         return capabilities.REGISTRY["guest_list_dir"].fn(
@@ -343,59 +394,59 @@ def build_mcp(ctl, pid: str | None = None):
         )
 
     @m.tool()
-    def guest_process_list(instance_id: str, ctx: Context) -> dict:
+    def guest_process_list(instance_id: str, ctx: Context) -> list[dict]:
         """List processes running in the guest."""
         iid = _guard(ctx, instance_id)
         return capabilities.REGISTRY["guest_process_list"].fn(ctl, pid, _user(ctx), instance_id=iid)
 
     @m.tool()
-    def guest_list_windows(instance_id: str, ctx: Context) -> dict:
-        """List the guest's visible windows (title/hwnd/pid)."""
+    def guest_list_windows(instance_id: str, ctx: Context) -> list[dict]:
+        """List the guest's visible windows (id/title/app/x/y/w/h/visible)."""
         iid = _guard(ctx, instance_id)
         return capabilities.REGISTRY["guest_list_windows"].fn(ctl, pid, _user(ctx), instance_id=iid)
 
     @m.tool()
-    def guest_window_action(instance_id: str, action: str, ctx: Context, title: str = "") -> dict:
-        """Drive a guest window: activate|close|min|max|restore (match by title)."""
+    def guest_window_action(instance_id: str, action: str, id: str, ctx: Context) -> dict:
+        """Drive a guest window: activate|close|minimize|maximize|move (select by id)."""
         iid = _guard(ctx, instance_id)
         return capabilities.REGISTRY["guest_window_action"].fn(
-            ctl, pid, _user(ctx), instance_id=iid, action=action, title=title
+            ctl, pid, _user(ctx), instance_id=iid, action=action, id=id
         )
 
     @m.tool()
-    def guest_send_keys(instance_id: str, keys: str, ctx: Context, control: str = "") -> dict:
-        """Type into the guest (AutoIt Send syntax); control= to target a control without stealing focus."""
+    def guest_send_keys(instance_id: str, keys: str, ctx: Context) -> dict:
+        """Type into the guest (VA1 key tokens, e.g. {ctrl}a or {enter})."""
         iid = _guard(ctx, instance_id)
         return capabilities.REGISTRY["guest_send_keys"].fn(
-            ctl, pid, _user(ctx), instance_id=iid, keys=keys, control=control
+            ctl, pid, _user(ctx), instance_id=iid, keys=keys
         )
 
     @m.tool()
     def guest_click(
-        instance_id: str, ctx: Context, x: int = -1, y: int = -1, control: str = "", title: str = ""
+        instance_id: str, ctx: Context, x: int, y: int, button: int = 1, count: int = 1
     ) -> dict:
-        """Click in the guest — screen coords, or a named control (title+control)."""
+        """Click at guest screen coordinates."""
         iid = _guard(ctx, instance_id)
         return capabilities.REGISTRY["guest_click"].fn(
-            ctl, pid, _user(ctx), instance_id=iid, x=x, y=y, control=control, title=title
+            ctl, pid, _user(ctx), instance_id=iid, x=x, y=y, button=button, count=count
         )
 
     @m.tool()
-    def guest_reg_read(instance_id: str, key: str, name: str, ctx: Context) -> dict:
+    def guest_reg_read(instance_id: str, key: str, value: str, ctx: Context) -> dict:
         """Read a registry value in the guest."""
         iid = _guard(ctx, instance_id)
         return capabilities.REGISTRY["guest_reg_read"].fn(
-            ctl, pid, _user(ctx), instance_id=iid, key=key, name=name
+            ctl, pid, _user(ctx), instance_id=iid, key=key, value=value
         )
 
     @m.tool()
     def guest_reg_write(
-        instance_id: str, key: str, name: str, value: str, ctx: Context, type: str = "REG_SZ"
+        instance_id: str, key: str, value: str, data: str, ctx: Context, type: str = "REG_SZ"
     ) -> dict:
         """Write a registry value in the guest."""
         iid = _guard(ctx, instance_id)
         return capabilities.REGISTRY["guest_reg_write"].fn(
-            ctl, pid, _user(ctx), instance_id=iid, key=key, name=name, value=value, type=type
+            ctl, pid, _user(ctx), instance_id=iid, key=key, value=value, data=data, type=type
         )
 
     @m.tool()
@@ -426,29 +477,11 @@ def build_mcp(ctl, pid: str | None = None):
         return capabilities.REGISTRY["guest_screenshot"].fn(ctl, pid, _user(ctx), instance_id=iid)
 
     @m.tool()
-    def wbc_apply_guest_proxy(instance_id: str, ctx: Context) -> dict:
-        """Point this guest's browser/system proxy at the project's wayback-cache-proxy
-        (so a legacy artwork's dead web deps resolve through the archive). Needs wbc
-        enabled for the project + the in-guest agent reachable."""
-        iid = _guard(ctx, instance_id)
-        return capabilities.REGISTRY["wbc_apply_guest_proxy"].fn(
-            ctl, pid, _user(ctx), instance_id=iid
-        )
-
-    @m.tool()
-    def wbc_clear_guest_proxy(instance_id: str, ctx: Context) -> dict:
-        """Turn this guest's browser/system proxy back off (counterpart to apply)."""
-        iid = _guard(ctx, instance_id)
-        return capabilities.REGISTRY["wbc_clear_guest_proxy"].fn(
-            ctl, pid, _user(ctx), instance_id=iid
-        )
-
-    @m.tool()
     def wbc_install_guest_ca(instance_id: str, ctx: Context) -> dict:
         """Install the project's MITM root CA into this guest's trust stores (Windows
-        root store + Firefox enterprise-roots) so https sites load through the proxy
-        with NO cert warning. Normally automatic on wbc_apply_guest_proxy; call this to
-        (re)install manually. Needs wbc enabled + the CA generated (stack brought up)."""
+        root store + Firefox, Linux, Mac OS X keychain) so https sites load through the
+        host intercept with NO cert warning. Automatic on VM start; call this to
+        (re)install manually. Needs the project gateway + the CA generated."""
         iid = _guard(ctx, instance_id)
         return capabilities.REGISTRY["wbc_install_guest_ca"].fn(
             ctl, pid, _user(ctx), instance_id=iid
@@ -457,7 +490,7 @@ def build_mcp(ctl, pid: str | None = None):
     @m.tool()
     def wbc_enable(ctx: Context, project: str = "") -> dict:
         """Bring UP the project's wayback-cache-proxy stack (serves archived web so a
-        legacy artwork's dead URLs resolve). Then wbc_apply_guest_proxy points a VM at it."""
+        legacy artwork's dead URLs resolve). The host intercepts every VM's :80/:443 into it."""
         _deny_read_only(ctx)
         proj = ctl.registry.get_project(pid or project)
         auth.require_project(_user(ctx), proj)
@@ -559,8 +592,7 @@ def build_mcp(ctl, pid: str | None = None):
     @m.tool()
     def instance_capabilities(instance_id: str, ctx: Context) -> dict:
         """What ACTUALLY works on this VM's guest OS — capabilities, guest_os, agent runtime, log
-        sources. Check before assuming a tool works on an old/limited OS (e.g. Mac OS 9 has no
-        click/keys; some tiers have no event log or proxy support)."""
+        sources. Consult guest_status for the live VA1 tools list; optional tools differ by guest."""
         iid = _guard(ctx, instance_id)
         return capabilities.REGISTRY["instance_capabilities"].fn(
             ctl, pid, _user(ctx), instance_id=iid
@@ -578,15 +610,40 @@ def build_mcp(ctl, pid: str | None = None):
         )
 
     @m.tool()
+    def compare_runs(run_a: str, run_b: str, ctx: Context, project: str = "") -> dict:
+        """Compare two verify_running runs (their run_id) channel by channel: network, processes,
+        liveness, screen_text (OCR; clock/date digits normalized). Returns differences per hard
+        channel (these alone set the verdict), advisory_differences (screen_text: fuzzy OCR lines,
+        noisy), not_compared (missing in a run; OCR empty; rendering uncertain) and verdict differences_found |
+        no_differences_observed — never proof of equivalence. YOU judge what a difference means."""
+        return capabilities.REGISTRY["compare_runs"].fn(
+            ctl, _analysis_project(ctx, project), _user(ctx), run_a=run_a, run_b=run_b
+        )
+
+    @m.tool()
     def record_revival(
-        instance_id: str, revived: bool, ctx: Context, notes: str = "", snapshot: str = ""
+        instance_id: str,
+        revived: bool,
+        ctx: Context,
+        notes: str = "",
+        snapshot: str = "",
+        compared_with: str = "",
     ) -> dict:
         """Close the loop: record the revival OUTCOME to the artwork's drive (work/revival.json) and
         move it to the workbench stage, with an auto-captured screenshot as evidence. Call ONCE you've
-        judged whether the work runs, so the result is durable and feeds the exhibition stage."""
+        judged whether the work runs, so the result is durable and feeds the exhibition stage.
+        compared_with: an earlier verify_running run_id; the compare_runs result is stored under
+        `comparison`."""
         iid = _guard(ctx, instance_id)
         return capabilities.REGISTRY["record_revival"].fn(
-            ctl, pid, _user(ctx), instance_id=iid, revived=revived, notes=notes, snapshot=snapshot
+            ctl,
+            pid,
+            _user(ctx),
+            instance_id=iid,
+            revived=revived,
+            notes=notes,
+            snapshot=snapshot,
+            compared_with=compared_with,
         )
 
     # --- helpers: stock the drive from the tools library (research/68 §3) ---
@@ -714,7 +771,8 @@ def build_mcp(ctl, pid: str | None = None):
         the workspace into the project's served registry and make their web/state/poll/
         signal handlers live. This is the step that turns authored code into a running
         plugin. Returns {ok, loaded:[ids], errors:[...]} — if a plugin failed to load the
-        error/traceback is in `errors`, so fix your plugin.py and bind again."""
+        error/traceback is in `errors`, so fix your plugin.py and bind again.
+        Project-admin only (the plugin runs inside the controller process)."""
         _deny_read_only(ctx)
         return capabilities.REGISTRY["plugin_bind"].fn(
             ctl, _plugin_project(ctx, project), _user(ctx)
@@ -874,11 +932,12 @@ def build_mcp(ctl, pid: str | None = None):
 
         @m.tool()
         def set_audio_capture(
-            instance_id: str, ctx: Context, enable: bool = True, sound_model: str = "ich6"
+            instance_id: str, ctx: Context, enable: bool = True, sound_model: str | None = None
         ) -> dict:
-            """Define a VM with a host-capturable PipeWire audiodev + sound card so its
-            audio can be streamed to the browser (the 'Enable sound' toggle). Admin only;
-            applies on next boot. enable=False reverts audio to 'none'. Requires a
+            """Define a VM with a host-capturable audiodev (into its PipeWire null sink) so
+            its audio can be streamed to the browser (the 'Enable sound' toggle). Admin only;
+            applies on next boot. sound_model is x86 only (default ac97); ppc/mac99 and q800
+            use their onboard sound. enable=False reverts audio to 'none'. Requires a
             PipeWire daemon on the host (see docs)."""
             _guard(ctx, instance_id, admin=True)
             return ctl.set_audio_capture(

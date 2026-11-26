@@ -97,23 +97,6 @@ class UploadStore:
         raise KeyError(f"upload {uid!r} not found in project {pid!r}")
 
     # --- mutations --------------------------------------------------------
-    def add(self, pid: str, filename: str, data: bytes, by: str) -> dict:
-        uid = uuid.uuid4().hex[:12]
-        rec = Upload(
-            id=uid,
-            name=sanitize_filename(filename),
-            size=len(data),
-            sha256=hashlib.sha256(data).hexdigest(),
-            uploaded_at=datetime.now().isoformat(timespec="seconds"),
-            by=by,
-        )
-        self.blob_path(pid, uid).write_bytes(data)
-        with self._lock(pid):
-            items = self._load(pid)
-            items.append(asdict(rec))
-            self._save(pid, items)
-        return asdict(rec)
-
     def add_stream(
         self,
         pid: str,
@@ -127,7 +110,7 @@ class UploadStore:
         """Stream a file-like ``fileobj`` (e.g. an UploadFile's spooled temp file) to
         the blob in chunks — hashing + sizing as it flows, never buffering the whole
         payload. Enforces ``max_bytes`` mid-stream (deleting the partial blob and
-        raising ValueError if exceeded). The counterpart to :meth:`add` for large files."""
+        raising ValueError if exceeded)."""
         uid = uuid.uuid4().hex[:12]
         blob = self.blob_path(pid, uid)
         h = hashlib.sha256()

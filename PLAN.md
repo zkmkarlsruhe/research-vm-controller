@@ -6,7 +6,7 @@
 **KB:** `b212f7a8-217c-4b82-aeba-ef9aa19c0b85`
 
 > **⚠️ Superseded structure (decisions 2026-06-20).** This doc's "extract core in place" framing is
-> outdated. Current structure: base folder `/x/coding/01-zkm/vmctl/` holding **two repos + a shared
+> outdated. Current structure: base folder `<workspace>/vmctl/` holding **two repos + a shared
 > Poetry `vmctl-core` package** — `vmctl-core/` (shared: backends, the **new shared plugin spec**,
 > snapshots, screen, guest I/O) + `research-vm-controller/` (this app) + later
 > `exhibition-vm-controller/`. **Exhibition must run without research** (dep arrow: app → core only).
@@ -169,7 +169,7 @@ front-ends.
    code-server  (workspace + plugin skeleton)
    wayback-cache-proxy  (PER PROJECT — own instance; archived-web resilience so the
                          artwork's dead/Wayback dependencies keep resolving offline.
-                         Reuses /x/coding/01-zkm/wayback-cache-proxy; pairs with the
+                         Reuses wayback-cache-proxy; pairs with the
                          network monitor's mitmproxy record/replay)
    [werk-vms]   qemu-direct: in-stack | libvirt-broker: on a VM node
    s3 area      (GARR-Cubbit)

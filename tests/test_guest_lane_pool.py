@@ -20,7 +20,7 @@ def _reset_cursors():
 
 
 def test_control_and_drive_pinned():
-    assert gb.lane_for_tool("system_info", base_sock="/s/vm.sock", lanes=8) == gb.LANE_CONTROL
+    assert gb.lane_for_tool("hello", base_sock="/s/vm.sock", lanes=8) == gb.LANE_CONTROL
     assert gb.lane_for_tool("list_processes", base_sock="/s/vm.sock", lanes=8) == gb.LANE_CONTROL
     assert gb.lane_for_tool("screenshot", base_sock="/s/vm.sock", lanes=8) == gb.LANE_DRIVE
     assert gb.lane_for_tool("send_keys", base_sock="/s/vm.sock", lanes=8) == gb.LANE_DRIVE
@@ -28,7 +28,7 @@ def test_control_and_drive_pinned():
 
 def test_heavy_and_unknown_go_to_worker_pool():
     _reset_cursors()
-    for tool in ("run_shell", "reg_read", "totally_unknown_tool"):
+    for tool in ("run_shell", "win.reg_read", "totally_unknown_tool"):
         lane = gb.lane_for_tool(tool, base_sock="/s/vm.sock", lanes=8)
         assert lane >= gb.WORKER_BASE, f"{tool} should hit the worker pool, got lane {lane}"
         assert lane < 8
@@ -37,7 +37,7 @@ def test_heavy_and_unknown_go_to_worker_pool():
 def test_file_transfer_pinned_to_control_lane():
     # Large read_file replies wedge a vioser worker lane; the whole chunked-transfer
     # family is pinned to .0, which carries big replies cleanly (see FILE_TOOLS).
-    for tool in ("read_file", "write_file", "delete_file"):
+    for tool in ("read_file", "write_file", "delete"):
         assert gb.lane_for_tool(tool, base_sock="/s/vm.sock", lanes=8) == gb.LANE_CONTROL
 
 
@@ -76,7 +76,7 @@ def test_round_robin_wraps_past_pool_size():
     _reset_cursors()
     lanes = 4  # workers = .2, .3
     base = "/s/vm.sock"
-    seq = [gb.lane_for_tool("python", base_sock=base, lanes=lanes) for _ in range(6)]
+    seq = [gb.lane_for_tool("run_script", base_sock=base, lanes=lanes) for _ in range(6)]
     assert seq == [2, 3, 2, 3, 2, 3], seq
 
 
@@ -93,7 +93,7 @@ def test_single_lane_collapses_to_zero():
     """AGENT_LANES=1 -> no worker pool: every category resolves to lane .0 so an old
     single-channel golden keeps working."""
     _reset_cursors()
-    for tool in ("system_info", "screenshot", "run_shell", "unknown"):
+    for tool in ("hello", "screenshot", "run_shell", "unknown"):
         assert gb.lane_for_tool(tool, base_sock="/s/vm.sock", lanes=1) == 0
 
 

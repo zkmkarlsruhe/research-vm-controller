@@ -20,6 +20,7 @@ import json
 import threading
 from pathlib import Path
 
+from vmctl_core.backends.base import BackendError
 from vmctl_core.project_net import MAX_INDEX, LibvirtNetworks, ProjectNet
 
 
@@ -93,6 +94,8 @@ class LibvirtNetManager:
         self.cfg = config
         self._reg = _IndexRegistry(Path(config.state_dir) / "project_nets.json")
         self._nets = LibvirtNetworks(uri=getattr(config, "libvirt_uri", "qemu:///system"))
+        self._locks: dict[str, threading.Lock] = {}
+        self._locks_guard = threading.Lock()
 
     def project_net(self, pid: str) -> ProjectNet:
         """The project's :class:`ProjectNet` (allocating its index if it has none). Pure
@@ -109,7 +112,18 @@ class LibvirtNetManager:
         """Allocate the index + create/start the isolated libvirt net, idempotently.
         Returns the :class:`ProjectNet` the guest NIC should join."""
         pn = self.project_net(pid)
-        self._nets.ensure(pn)
+        with self._locks_guard:
+            lock = self._locks.setdefault(str(pid), threading.Lock())
+        # concurrent first starts in one project raced exists() -> net-define (409 on 4 of 5)
+        with lock:
+            try:
+                self._nets.ensure(pn)
+            except BackendError as e:
+                # defined by someone outside this lock (another process) between check and
+                # define: the net exists now, so finish autostart/start on it
+                if "already exists" not in str(e) or not self._nets.exists(pn.name):
+                    raise
+                self._nets.ensure(pn)
         return pn
 
     def teardown(self, pid: str) -> None:

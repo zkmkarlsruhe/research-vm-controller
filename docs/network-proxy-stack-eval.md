@@ -16,9 +16,9 @@ ONE rung, with room for OTHER proxies.
 Every claim carries a `file:line` reference. Paths are relative to one of three
 repo roots (absolute forms given once here):
 
-- `rvmc/…` &rarr; `/x/coding/01-zkm/vmctl/research-vm-controller/rvmc/`
-- `core/…` &rarr; `/x/coding/01-zkm/vmctl/vmctl-core/vmctl_core/`
-- `wbc/…` &rarr; `/x/coding/01-zkm/wayback-cache-proxy/proxy/wayback_proxy/`
+- `rvmc/…` &rarr; `<checkout>/research-vm-controller/rvmc/`
+- `core/…` &rarr; `<checkout>/vmctl-core/vmctl_core/`
+- `wbc/…` &rarr; `<checkout>/wayback-cache-proxy/proxy/wayback_proxy/`
 
 `[VERIFIED]` = read directly in this analysis. `[INFERRED]` = deduced, not proven
 by a single line. Anything unmarked is verified.
@@ -157,6 +157,10 @@ The proxy mints leaves per project from a cert profile (`rvmc/wbc.py:63-68`,
 
 ### 2.1 How the guest is pointed at the proxy
 
+> **Superseded 2026-10-16.** rvmc no longer writes any proxy setting into a guest (rvmc !164);
+> all guest web traffic is captured on the host (§4.3). The text below records the guest-proxy
+> era this evaluation was written against.
+
 On `wbc_enable` (or when a VM boots in a wbc-enabled project), for each running
 instance the controller calls `_wbc_autoconfig_instance` → `wbc_apply_guest_proxy`
 (`rvmc/controller.py:685-696`, `563`; `wbc_apply_guest_proxy` guards on
@@ -212,6 +216,9 @@ Python (works on XP with no certutil) and to Firefox enterprise-roots; Linux use
 `update-ca-certificates`. macOS9 has no path here (no `install_ca` capability).
 
 ### 2.4 The transparent raw-:80 leg
+
+> **Superseded 2026-10-16.** The per-guest opt-in DNAT is gone; capture is per project and always
+> on while the project runs a gateway, for :80 and :443 (§4.3).
 
 For period clients that ignore the proxy (D), an opt-in per-guest `nat PREROUTING
 DNAT` keyed to the guest IP redirects tcp:80 to a stack-wide listener on the gateway
@@ -357,24 +364,68 @@ A rung is a small interface: `can_handle(flow) -> bool` and `handle(flow) -> res
 and plugin registry already use, `wbc/backend.py:66-73`, `core/plugins/runtime.py:186-200`).
 This makes "more than the wbcp" a registration, not a rewrite.
 
-### 4.3 How each golden image hooks into R
+### 4.3 How each golden image hooks into R — as built (host DNAT)
 
-The hook differs by OS capability (§1.3) — R must accept traffic through THREE doors,
-because no single door reaches every guest:
+The first version of this section proposed three doors: a guest proxy setting for proxy-aware
+guests, a transparent DNAT for raw-socket guests, and a DNS writer. The guest proxy door was the
+source of a whole failure class (dead proxies left in guests and baked into goldens, Firefox
+`lockPref` not reset, Mac OS X without proxy or CA, raw-socket apps ignoring it anyway). It was
+dropped. As built (2026-10-16), **every** guest of a gateway project is captured on the host;
+the guest gets no proxy setting.
 
-- **Proxy door** (proxy-aware guests: Windows, Linux, macOS X): keep
-  `configure_proxy` pointing WinINET/netsh/gsettings/networksetup at R's HTTP(S)
-  listener. This is the existing `contract.configure_proxy(addr, bypass)` seam
-  (`core/guestos/contract.py:113`) — R just replaces the wbc address as the target.
-- **Transparent door** (raw-socket guests, and macOS9 which has no proxy door):
-  generalize today's :80 DNAT (`rvmc/transparent.py`) into a per-guest DNAT of a
-  *configurable port set* → R's transparent listener(s). Add a :443 SNI-terminating
-  listener (mint leaves from the project CA, the same CA the wbc MITM already uses) to
-  close gap E, and a generic TCP door for gap F.
-- **DNS door** (systemic fix for gap H): give R the ability to write dnsmasq
-  `addnhosts`/`address=` records per project from the `Endpoint`/`Dns` contract
-  (`core/network_config.py:77-110`) so baked hostnames resolve to the gateway and get
-  caught by the transparent door, instead of relying on per-artwork IP-patching.
+Prerequisite (vmctl-core !35): the project net's DHCP hands out the gateway as default route
+(`dhcp-option=3,10.177.<idx>.1`, overriding libvirt's empty option for isolated nets;
+`redefine()` for existing nets). Off-subnet destinations land on the gateway; DNAT to a local
+address goes to INPUT, so the live web stays blocked (FORWARD REJECT).
+
+Per-project iptables rules, tag `rvmc-wbc-transparent:p:<pid>`, inserted before DOCKER
+(`rvmc/transparent.py`):
+
+| door | match on `-i rvmc-p<idx>0` | target | listener |
+|---|---|---|---|
+| :80 | tcp dport 80, `! -d 10.177.<idx>.0/24` | DNAT `<gw>:28700` | rebuilds the absolute URI from `Host:`, relays into the project's wbc (or the router when `router_primary`) |
+| DNS | udp dport 53 `-d <gw>` (no subnet exception) | REDIRECT `:28700` | answers every A query with a stable IP from the synthetic pool; `vmctl.local`, the host name and the gateway literal stay on the gateway |
+| :443 | tcp dport 443 `-d 198.18.0.0/15` | DNAT `<gw>:28701` | TLS door, see below |
+
+- **Synthetic pool** `198.18.0.0/15` (RFC 2544, never a real host): one stable IP per name,
+  stack-wide, persisted in `state/synthetic_dns.json`. The project comes from the ingress bridge
+  and source subnet, not from the IP. The pool is what keeps the hostname for :443 when the
+  client sends no SNI (XP/2000 Schannel, IE6/IE8).
+- **TLS door** (:28701): `SO_ORIGINAL_DST` -> pool name; reads the ClientHello and parses SNI
+  (SNI wins on a mismatch, logged); no name -> close + audit (fail-closed). Then
+  `CONNECT <name>:443` to the project's wbc, waits for `200`, replays the ClientHello and splices
+  both directions. wbc MITMs with a leaf from the project CA.
+- **Cert profile per guest:** the door adds `X-WBC-Cert-Profile: <profile>` to the CONNECT
+  (source IP -> instance -> `_wbc_cert_profile`), so one project mixes SHA-1 leaves for XP and
+  SHA-256 for Win10 (rvmc !163). wbc honours the header only from the trusted gateway peer
+  (wayback-cache-proxy !56); the :80 relay strips any copy a guest sends.
+- **Lifecycle:** rules exist exactly while `wbc.gateway_needed(pid)` holds **and** the stack is
+  running (rvmc !160): set in `_wbc_prepare`, removed after `wbc.down()` and on project delete,
+  re-applied idempotently (`-C`) for every gateway project at rvmc start. No guest agent and no
+  guest write is involved. `br_netfilter` is not loaded, so guest-to-guest traffic on the bridge
+  never passes these rules; the subnet exception covers it anyway.
+- **What stays in the guest** (rvmc !162, !164, !169): only what the MITM needs — the project CA
+  (Windows `LOCAL_MACHINE\ROOT` via `CERT_STORE_PROV_SYSTEM_W`; Linux both roots; Mac OS X via
+  vmctl-core `install_ca`, Tiger `certtool`, 10.6 `security` through `sudo -n`), Firefox
+  `enterprise_roots` plus a direct CA import, HSTS/TLS relaxation and `SecureProtocols` with
+  TLS 1.0 for IE. Installed after start once the agent answers, also for plugin-only projects.
+- **Web store:** shares gateway :80; a request with `Host: vmctl.local` is handed to the store,
+  whose :80 REDIRECT is scoped to the project's own gateway (rvmc !165, !167).
+
+Not covered (known limits):
+- q800 guests (SLiRP, not on the project bridge).
+- Ports other than 80/443; non-HTTP protocols.
+- :443 to an IP literal (no pool name, not captured).
+- HTTPS for plugin shims via the router: `router_gateway` answers `CONNECT` with 501 (P2b);
+  the TLS door always goes to wbc.
+- Mac OS X 10.6: the CA install needs a sudoers line in the golden (agent runs as `vmctl`).
+
+MRs: wayback-cache-proxy !54 (CI), !55 (MITM on main + ClientHello race fix), !56 (per-CONNECT
+cert profile hint, reload fix); vmctl-core !35 (DHCP default route), !36 (Tiger CA), !37 (10.6 CA
+via `sudo -n`); rvmc !157, !159 (project :80 + DNS door), !160, !161 (:443 door + pool), !162,
+!163, !164 (no guest proxy), !158 (wbc image pinned on Harbor), !165, !167, !168 (docker without
+sudo), !169, !170 (running proxies recreated on the current image pin); vmctl-deploy !10
+(autodeploy brings the vmctl-core pin along with rvmc).
 
 ### 4.4 How a plugin declares what it claims
 
@@ -449,10 +500,9 @@ Adopt **Option 2** for rvmctl. Concretely:
    containerized ones — and forward method+body so POST plugins work (fixes gap B/2).
 3. Rung N = wbc, demoted to one HTTP(S) archive rung (chain inside it simplified to
    pywb→cache→wayback; the plugin `local` rung moves UP into R).
-4. Three doors into R: reuse `configure_proxy` for proxy-aware guests; generalize the
-   :80 DNAT to a configurable port set and add a :443 SNI door (reuse project CA) and
-   a generic TCP door for raw/non-HTTP (fixes gaps E/F/1); add a dnsmasq writer fed by
-   the `Endpoint`/`Dns` contract for baked hostnames (fixes gap H/3).
+4. Doors into R: host DNAT only, no guest proxy setting (built, §4.3): :80, the DNS door
+   with the synthetic pool, and the :443 TLS door (fixes gaps D/E/H/3). Still open: a generic
+   TCP door for raw/non-HTTP ports (gaps F/1).
 5. Consume the autopsy `network-config.json` `Endpoint.transport`/`method`/`ports`
    fields (`core/network_config.py:85-110`) to pre-seed which door + which rung each
    baked endpoint needs — the classification already exists upstream and is currently

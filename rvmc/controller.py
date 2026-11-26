@@ -10,30 +10,65 @@ import contextlib
 import json
 import os
 import re
+import shutil
+import socket
+import subprocess
 import threading
 import time
 import uuid
+import xml.etree.ElementTree as ET
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 
+from vmctl_core import promotion
+from vmctl_core.agentwire import (
+    AgentClient,
+    AgentError,
+    Hello,
+    ProtocolError,
+    Reply,
+    TCPTransport,
+    UnixTransport,
+    _va1,
+)
+from vmctl_core.agentwire.client import Arguments
+from vmctl_core.backends import (
+    BackendError,
+    BasiliskIIBackend,
+    MacEmuSettings,
+    ProcessBackend,
+    ProcessSpec,
+    Q800Backend,
+    SheepShaverBackend,
+    clone_process,
+    clone_q800,
+)
 from vmctl_core.backends.libvirt_backend import LibvirtBackend
+from vmctl_core.backends.registry import PROCESS, Q800, resolve_backend_kind
 from vmctl_core.capture import NetworkMonitor
-from vmctl_core.catalog import Catalog, load_catalog
-from vmctl_core.clone import clone_base
+from vmctl_core.clone import clone_base, create_ppc_tap, ppc_tap_name
 from vmctl_core.guestos import Capability, default_registry, gate_by_agent
+from vmctl_core.guestos.modules.mac_os_x import MacOSXModule
 from vmctl_core.instance import VMInstance
 from vmctl_core.media import build_iso
+from vmctl_core.paths import safe_segment
 from vmctl_core.project import Project, Registry
 from vmctl_core.tools import ToolsLibrary
 
 import rvmc
 
+from .catalog import Catalog, load_catalog, work_catalog_files
 from .config import RvmcConfig
+from .guest_bridge import GUEST_EXEC_MARGIN, exec_timeout
 from .techniques.catalog import get_technique
 from .vnc import WebsockifyManager
 
 POWER_ACTIONS = ("start", "stop", "shutdown", "restart", "reset")
+# Press-to-release hold for injected clicks: guests that poll the mouse per frame
+# (Director projectors) miss a zero-length click; 0.3 s was reliable on OS 9.
+_CLICK_HOLD_S = 0.3
 
 
 def _host_of(url: str) -> str:
@@ -54,6 +89,18 @@ _AI_KEY_TTL_S = 300
 _TS_PREFIX = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}")
 
 
+def _uses_vioser(ctl, inst) -> bool:
+    """The catalog decides the transport: agent_channel true = virtio-serial lanes, else TCP 9009.
+    A socket file alone is no evidence: the removed tcp_helper left unix sockets at the same path.
+    Without a catalog entry the socket file decides (Windows 98 never has a channel)."""
+    sock_exists = ctl.agent_sock_path(inst.domain_name).exists()
+    try:
+        hw = ctl.catalog().get(inst.base_id).hw
+        return bool(getattr(hw, "agent_channel", False)) and sock_exists
+    except Exception:
+        return sock_exists and not ctl._base_os(inst).startswith("windows-98")
+
+
 class CapabilityUnsupported(RuntimeError):
     """A guest action was requested that the instance's guest OS does not support
     (research/32 capability gating). The API maps this to a clear 4xx."""
@@ -65,39 +112,23 @@ class ProjectDeleteError(RuntimeError):
     maps this to a 503 so the operator retries rather than silently orphaning a live VM."""
 
 
-class _Mac9GuestContext:
-    """Minimal GuestContext for a Mac OS 9 instance (research/64). Satisfies the
-    vmctl-core GuestContext protocol enough for MacOS9Module.read_logs: a guest_call
-    that POSTs to the faceless agent's HTTP /rpc, plus the resolved base image. The
-    heavyweight file/CD/key methods aren't needed by read_logs, so they delegate to
-    the controller's mac9 path or are left unimplemented (read_logs never calls them)."""
-
-    def __init__(self, controller, inst):
-        self._c = controller
-        self.instance_id = inst.id
-        self._inst = inst
-        try:
-            self.base = controller.catalog().get(inst.base_id)
-        except Exception:
-            self.base = None
-
-    def guest_call(self, tool: str, *, timeout: float = 20.0, **args) -> dict:
-        return self._c.mac9_guest_call(self.instance_id, tool, _timeout=timeout, **args)
-
-
 # --- guest-side scripts for installing the MITM root CA (run via the agent) ----
 # Add a DER cert to the Windows LOCAL MACHINE ROOT store via crypt32. Works on XP
 # (no certutil.exe). We open the LOCAL_MACHINE store with CertOpenStore (NOT the
 # per-user CertOpenSystemStore, which pops a modal "do you trust this CA?" dialog
 # that hangs the windowless agent). CERT_STORE_ADD_REPLACE_EXISTING (3) is idempotent.
+# Python 2.5 safe (win98 agent): no json, no `with`; the result is the marker line on stdout
+# and the exit code, which _win_guest_py checks.
 _WIN_CA_INSTALL_PY = r"""
-import base64, ctypes, json
+import base64, ctypes, sys
 from ctypes import wintypes
 der = base64.b64decode("__DER_B64__")
 crypt32 = ctypes.windll.crypt32
 X509_ASN_ENCODING = 0x00000001
 CERT_STORE_ADD_REPLACE_EXISTING = 3
-CERT_STORE_PROV_SYSTEM_A = ctypes.c_char_p(9)
+# _W (10), not _A (9): pvPara below is a wide string, and _A read it as the
+# one-byte name "R" -> the cert landed in a store called "R", never in ROOT.
+CERT_STORE_PROV_SYSTEM_W = ctypes.c_char_p(10)
 CERT_SYSTEM_STORE_LOCAL_MACHINE = 2 << 16
 crypt32.CertOpenStore.restype = ctypes.c_void_p
 crypt32.CertOpenStore.argtypes = [
@@ -105,66 +136,45 @@ crypt32.CertOpenStore.argtypes = [
 crypt32.CertAddEncodedCertificateToStore.argtypes = [
     ctypes.c_void_p, wintypes.DWORD, ctypes.c_char_p, wintypes.DWORD,
     wintypes.DWORD, ctypes.c_void_p]
-out = {"ok": False}
+# 64-bit Python: without argtypes the store handle overflows a C int -> ArgumentError
+crypt32.CertCloseStore.argtypes = [ctypes.c_void_p, wintypes.DWORD]
 h = crypt32.CertOpenStore(
-    CERT_STORE_PROV_SYSTEM_A, 0, None, CERT_SYSTEM_STORE_LOCAL_MACHINE, "ROOT")
+    CERT_STORE_PROV_SYSTEM_W, 0, None, CERT_SYSTEM_STORE_LOCAL_MACHINE, "ROOT")
 if not h:
-    out["error"] = "CertOpenStore(LOCAL_MACHINE\\ROOT) failed"
-    print(json.dumps(out)); raise SystemExit
+    print("RVMC_ERR CertOpenStore(LOCAL_MACHINE\\ROOT) failed")
+    sys.exit(1)
 ok = crypt32.CertAddEncodedCertificateToStore(
     h, X509_ASN_ENCODING, der, len(der),
     CERT_STORE_ADD_REPLACE_EXISTING, None)
 crypt32.CertCloseStore(h, 0)
-out["ok"] = bool(ok)
 if not ok:
-    out["error"] = "CertAddEncodedCertificateToStore failed"
-print(json.dumps(out))
+    print("RVMC_ERR CertAddEncodedCertificateToStore failed")
+    sys.exit(1)
+print("RVMC_OK")
 """
 
-# Drop an AutoConfig that flips security.enterprise_roots.enabled so Firefox honours
-# the Windows root store, plus a user.js in each profile. Covers Firefox 52 ESR
-# (which predates policies.json). Locates the install dir + profiles dynamically.
-_WIN_FF_AUTOCONFIG_PY = r"""
-import os, glob, json
-out = {"autoconfig": [], "user_js": [], "errors": []}
-# 1) install-dir AutoConfig
-ffdirs = []
-for root in [os.environ.get("ProgramFiles",""), os.environ.get("ProgramFiles(x86)","")]:
-    if root:
-        ffdirs += glob.glob(os.path.join(root, "Mozilla Firefox"))
-        ffdirs += glob.glob(os.path.join(root, "*Firefox*"))
-for d in dict.fromkeys(ffdirs):
-    if not os.path.isfile(os.path.join(d, "firefox.exe")):
-        continue
-    try:
-        cfg = ("// rvmc wbc MITM CA trust\n"
-               'pref("general.config.filename", "mozilla.cfg");\n'
-               'pref("general.config.obscure_value", 0);\n')
-        prefdir = os.path.join(d, "defaults", "pref")
-        if not os.path.isdir(prefdir):
-            os.makedirs(prefdir)
-        open(os.path.join(prefdir, "autoconfig.js"), "w").write(cfg)
-        mozcfg = ("//\n"
-                  'lockPref("security.enterprise_roots.enabled", true);\n')
-        open(os.path.join(d, "mozilla.cfg"), "w").write(mozcfg)
-        out["autoconfig"].append(d)
-    except Exception as e:
-        out["errors"].append("%s: %s" % (d, e))
-# 2) per-profile user.js (belt-and-braces; applies even without AutoConfig)
-profroot = os.path.join(os.environ.get("APPDATA",""), "Mozilla", "Firefox", "Profiles")
-if os.path.isdir(profroot):
-    for prof in os.listdir(profroot):
-        pp = os.path.join(profroot, prof)
-        if not os.path.isdir(pp):
-            continue
-        try:
-            with open(os.path.join(pp, "user.js"), "a") as f:
-                f.write('\nuser_pref("security.enterprise_roots.enabled", true);\n')
-            out["user_js"].append(prof)
-        except Exception as e:
-            out["errors"].append("%s: %s" % (prof, e))
-print(json.dumps(out))
+# WinINET TLS floor for IE: SecureProtocols needs TLS 1.0 (0x80) or IE6 on XP (SSL2/3 only by
+# default) fails the handshake with the MITM proxy. Adds TLS 1.0-1.2 (0xA80) only when TLS 1.0
+# is missing; XP ignores the 1.1/1.2 bits.
+_WIN_SECURE_PROTOCOLS_PY = r"""
+try:
+    import winreg
+except ImportError:
+    import _winreg as winreg
+k = winreg.CreateKey(winreg.HKEY_CURRENT_USER,
+                     r"Software\Microsoft\Windows\CurrentVersion\Internet Settings")
+try:
+    old = winreg.QueryValueEx(k, "SecureProtocols")[0]
+except EnvironmentError:
+    old = None
+out = {"before": old, "after": old}
+if old is None or not (old & 0x80):
+    out["after"] = (old or 0) | 0xA80
+    winreg.SetValueEx(k, "SecureProtocols", 0, winreg.REG_DWORD, out["after"])
+winreg.CloseKey(k)
+print("RVMC_OK before=%r after=%r" % (out["before"], out["after"]))
 """
+
 
 # Linux Firefox: flip enterprise roots via a system-wide policies.json (modern FF).
 _LINUX_FF_ENTERPRISE_SH = (
@@ -174,6 +184,11 @@ _LINUX_FF_ENTERPRISE_SH = (
     'printf \'{"policies":{"Certificates":{"ImportEnterpriseRoots":true}}}\' '
     '> "$d/distribution/policies.json" 2>/dev/null; echo "$d"; fi; done; echo done'
 )
+
+
+def _agent_unreachable(e: Exception) -> bool:
+    """A transport failure (agent not reachable), as opposed to a tool that ran and failed."""
+    return isinstance(e, (OSError, _va1.FrameError)) or str(e).startswith("agent unreachable")
 
 
 class ResearchController:
@@ -200,6 +215,12 @@ class ResearchController:
     def __init__(self, config: RvmcConfig | None = None) -> None:
         self.config = config or RvmcConfig()
         self.registry = Registry(self.config.state_dir)
+        # classic-Mac process backends (q800): host prerequisites from VMCTL_* env
+        # (VMCTL_ROM_68K; the emulator itself is the base's pinned docker image) — never
+        # the catalog.
+        self.mac_settings = MacEmuSettings()
+        if "VMCTL_DOCKER_BIN" not in os.environ:  # q800 emulator containers: same docker as rvmc
+            self.mac_settings.docker_bin = self.config.docker_cmd
         novnc_dir = Path(rvmc.__file__).parent / "static" / "novnc"
         # per-artwork drives (research/68) — the artwork's canonical on-disk home;
         # skeletons are created by the provisioner (step 0), this just fixes the root.
@@ -216,19 +237,26 @@ class ResearchController:
             port=self.config.websockify_port,
             listen=self.config.websockify_listen,
         )
+        self._gain_relays: dict = {}  # iid -> vnc_gain_relay.GainRelay (Tiger noVNC)
+        self._gain_relays_lock = threading.Lock()
         self.iso_dir = Path(self.config.state_dir) / "isos"
         self.iso_dir.mkdir(parents=True, exist_ok=True)
         self.tools = ToolsLibrary(Path(self.config.state_dir) / "tools")
         self.agent_sock_dir = Path(self.config.state_dir) / "agent-sock"
         self.agent_sock_dir.mkdir(parents=True, exist_ok=True)
-        # Per-instance legacy-TCP agent proxies (win2000/win98/irix): domain -> TcpHelper.
-        # Lazily started in _agent_endpoint, stopped on power-off/delete (research/58).
-        self._tcp_helpers: dict = {}
-        # Per-domain mutex serializing tcp_helper get-or-create/stop: two concurrent
-        # first-touch guest_calls to the SAME legacy-TCP VM must not race two start()s
-        # (each _LaneServer.__init__ unlinks the socket) → orphaned helper thread/fd.
-        self._tcp_helper_locks: dict = {}
-        self._tcp_helper_locks_guard = threading.Lock()
+        self._agent_clients: dict[tuple[str, str], AgentClient] = {}
+        self._agent_clients_lock = threading.Lock()
+        self._agent_capture_locks: dict[str, threading.Lock] = {}
+        self._agent_hellos: dict[str, dict[str, str]] = {}
+        self._guest_ip_cache: dict[str, tuple[str, float]] = {}
+        # instance id -> last agent ping result (filled by the heartbeat thread, start_heartbeat)
+        from .agent_health import AgentHealth
+
+        self.agent_health = AgentHealth()
+        from .work_health import WorkHealth
+
+        self.work_health = WorkHealth()
+        self._heartbeat_stop = threading.Event()
         # Guards lazy _media_state init: two first-touch media calls in the threadpool
         # must not each build a state dict — recorders registered in the losing copy
         # would be unreachable for stop/status.
@@ -255,7 +283,9 @@ class ResearchController:
 
         self._ip_resolver = IpProjectResolver(
             list_instances=self.registry.list_instances,
-            guest_ip=lambda inst: self.backend(inst.domain_name).guest_ip(),
+            guest_ip=lambda inst: (
+                None if self._is_process(inst) else self.backend(inst.domain_name).guest_ip()
+            ),
         )
         from .owui import OwuiKeys, OwuiRegistrar
 
@@ -266,7 +296,7 @@ class ResearchController:
         self.owui_chats = OwuiChats(self.config)
         from .wbc import WbcProxy
 
-        self.wbc = WbcProxy(self.config)
+        self.wbc = WbcProxy(self.config, nets=self.libvirt_nets)
         # Net-isolation: publish + reach each project's proxy on ITS OWN gateway.
         if getattr(self.config, "per_project_net", False):
             self.wbc.gateway_for = self._project_gateway
@@ -295,6 +325,19 @@ class ResearchController:
         from .mcp_access_tokens import McpAccessTokens
 
         self.mcp_access_tokens = McpAccessTokens(self.config)
+        # tokens of projects deleted before delete_project revoked them (unreachable via the
+        # API: revoke needs the project). Best-effort; a failed write retries next start.
+        with contextlib.suppress(Exception):
+            live = {p.id for p in self.registry.list_projects()}
+            for orphan in {str(r.get("pid")) for r in self.mcp_access_tokens._rows} - live:
+                self.mcp_access_tokens.revoke_project(orphan)
+        # wbc.json entries of projects deleted before delete_project forgot them. An empty
+        # registry is never trusted as "no projects" (a failed load would wipe every config).
+        with contextlib.suppress(Exception):
+            live = {p.id for p in self.registry.list_projects()}
+            pruned = self.wbc.prune(live) if live else []
+            if pruned:
+                self._audit("auto", "wbc_config_pruned", "wbc.json", projects=pruned)
         # idempotent multi-subsystem project provisioner (registry + Authentik + OWUI +
         # wbc + members in ONE op) — the single source of "make this project correct".
         from .provision import ProjectProvisioner
@@ -316,42 +359,20 @@ class ResearchController:
         from .webstore import GuestWebStore
 
         self.webstore = GuestWebStore.for_controller(self)
-        # transparent HTTP intercept (rvmc.transparent): redirect raw-socket period
-        # clients (Director net Xtras / Flash / Java) that ignore the WinINET proxy to
-        # the project's wbc proxy. Stack-wide listener started by the API lifespan;
-        # per-instance DNAT applied on wbc proxy-apply when the project opts in.
+        # transparent HTTP intercept (rvmc.transparent): every guest of a project that needs
+        # its gateway has tcp :80 + DNS captured at the host firewall and relayed to the
+        # project's wbc/router — no guest setting involved. Stack-wide listener started by
+        # the API lifespan; per-project rules follow wbc.gateway_needed (_transparent_sync).
         from .transparent import TransparentIntercept
 
         self.transparent = TransparentIntercept.for_controller(self)
-        # DNS door (rvmc.dns_door): seed a project's baked HOSTNAMES (from the autopsy
-        # network-config contract) as gateway-pointing libvirt dnsmasq records, so a
-        # hostname-baked artwork's own DNS lookup lands on the gateway → the transparent
-        # door → the router/wbc ladder (the systemic fix vs per-artwork baked-IP patching).
-        # Applied on proxy-apply, cleared on proxy-clear. Best-effort.
-        from .dns_door import ProjectDnsDoor
-
-        self.dns_door = ProjectDnsDoor.for_controller(self)
         # Front-door router gateway (P2). Instantiated + served by the app lifespan
         # (rvmc.api), which owns the plugin registries the router routes to; declared
         # here so the attribute exists on the controller.
         self.router_gateway: Any = None
-        # P3 dual-pipeline: per-instance transport selector (vioser primary / control-NIC
-        # TCP fallback) + its health poller. Empty by default => guest_call dials the
-        # primary exactly as before; a selector only exists once a poller (config-gated)
-        # or an operator override creates one.
-        self._transport_selectors: dict[str, Any] = {}
-        self._health_pollers: dict[str, Any] = {}
-        # Host side of the guest HTTP outbound-poll rung (P3 §4.10): a per-domain command
-        # queue the /agent/<domain>/next|result routes drive. Always-available fallback the
-        # guest dials OUTBOUND (survives a wedged vioser + inbound-blocked guests).
-        from .poll_queue import PollQueue
-
-        self.poll_queue = PollQueue()
-        # source-IP -> domain memo for the source-IP poll routes (a guest_ip() virsh call per
-        # instance is too slow per poll); rebuilt rate-limited.
-        self._poll_ipmap: dict[str, str] = {}
-        self._poll_ipmap_at = 0.0
-        self._poll_ipmap_lock = threading.Lock()
+        # instance id -> token of its live post-start wbc auto-config thread (a newer start or a
+        # stop replaces/drops it, which ends the older thread)
+        self._wbc_autoconfig_tokens: dict[str, object] = {}
 
     # --- per-project workspace (code-server) -----------------------------
     def code_start(self, project_id: str) -> dict:
@@ -464,9 +485,10 @@ class ResearchController:
     def wbc_enable(self, project_id: str) -> dict:
         self.registry.get_project(project_id)  # KeyError -> 404 if missing
         r = self.wbc.enable_archiving(project_id)
-        # auto-config any already-running instances in this project so an enable on a
-        # live VM takes effect without a restart (best-effort per instance).
-        if r.get("ok") and self.wbc.get_config(project_id).get("auto_proxy", True):
+        self._transparent_sync(project_id)
+        # already-running instances get the project CA (and a stale-proxy clear) now, so an
+        # enable on a live VM takes effect without a restart (best-effort per instance).
+        if r.get("ok"):
             for v in self.list_instances(project_id):
                 if v.get("state") == "running":
                     self._wbc_autoconfig_instance(v["id"])
@@ -475,17 +497,27 @@ class ResearchController:
     def wbc_disable(self, project_id: str) -> dict:
         # Archiving off — but keep the gateway running if a plugin still needs it.
         self.registry.get_project(project_id)
-        return self.wbc.disable_archiving(project_id)
+        r = self.wbc.disable_archiving(project_id)
+        self._transparent_sync(project_id)  # a plugin project keeps its gateway + capture
+        return r
+
+    def _transparent_sync(self, pid: str) -> dict:
+        """Project capture rules on iff the project needs its gateway AND the proxy runs.
+        Rules without a running proxy DNAT the guest's :80 into a dead port (connection reset;
+        2026-10-16 win7-pipeline-test, a PHP/Flash work frontend). Callers bring the gateway
+        up first (ensure_gateway / enable); this only reflects the result. Best-effort."""
+        try:
+            if self.wbc.gateway_needed(pid) and self.wbc.proxy_running(pid):
+                return self.transparent.apply_project(pid)
+            return self.transparent.clear_project(pid)
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
 
     def wbc_status(self, project_id: str) -> dict:
         self.registry.get_project(project_id)
         return self.wbc.status(project_id)
 
-    # --- auto-config the guest's browser to USE the project's wbc proxy ----
-    # The guest is on virbr0 and can't reach wbc-project_<pid> by docker DNS, so the
-    # proxy is published at wbc.guest_proxy_addr(pid) = <virbr0 gateway>:<host port>.
-    # We point the guest's WinINET/IE proxy (registry) AND WinHTTP (netsh) at it for
-    # Windows, env/gsettings for Linux, via the in-guest agentbox.
+    # --- guest OS lookup ----------------------------------------------------
     def _base_os(self, inst) -> str:
         try:
             return (self.catalog().get(inst.base_id).os or "").lower()
@@ -507,7 +539,7 @@ class ResearchController:
     def guest_caps(self, inst):
         """Resolved Capabilities for this instance (OS module ∩ agent presence)."""
         try:
-            agent = bool(self.catalog().get(inst.base_id).agent)
+            agent = not self._is_process(inst) and bool(self.catalog().get(inst.base_id).agent)
         except Exception:
             agent = False
         return gate_by_agent(self._guest_module(inst).caps(), agent)
@@ -534,8 +566,7 @@ class ResearchController:
     #   journald  -> READ_LOGS      (Linux/text logs — reuses the agentbox reader)
     _HOST_LOG_SOURCES = ("qemu", "containers", "rvmc", "plugins")
 
-    # Mac OS 9 guest-side log sources (research/64), each routed to the vmctl-core
-    # MacOS9Module.read_logs(kind=...) over the HTTP agent. These reuse the SAME
+    # Mac OS 9 guest-side log sources, read with VA1 file/script tools. These reuse the SAME
     # log-viewer framework / API endpoint as Windows/Linux — no new UI.
     _MAC9_LOG_SOURCES = ("agentbox", "breadcrumb", "diagnostics")
 
@@ -545,14 +576,14 @@ class ResearchController:
         win:*/agentbox and an agentless Win10 shows host sources only."""
         caps = self.guest_caps(inst)
         sources = list(self._HOST_LOG_SOURCES)
-        # Mac OS 9 (research/64): its guest sources are read through the vmctl-core
-        # MacOS9Module.read_logs over the HTTP agent — agentbox (lifecycle log),
+        # Mac OS 9 guest sources use VA1 file/script tools — agentbox (lifecycle log),
         # breadcrumb (UP/DOWN crash record), diagnostics (live Gestalt/memory/procs).
         # AGENT/READ_LOGS are stripped by gate_by_agent on an agentless mac9 base, so
         # a stub golden shows host sources only.
         if self._is_mac9(inst):
             if caps.supports(Capability.AGENT):
-                sources += list(self._MAC9_LOG_SOURCES)
+                # System 7 (68k agent): its own log only; mac9 also has breadcrumb/diagnostics
+                sources += ["agentbox"] if self._is_mac68k(inst) else list(self._MAC9_LOG_SOURCES)
             return sources
         if caps.supports(Capability.AGENT):
             sources.append("agentbox")
@@ -577,6 +608,19 @@ class ResearchController:
                 "note": "No in-guest agent on this base — no in-guest code execution.",
             }
         os_label = self._base_os(inst)
+        if self._is_mac68k(inst):
+            return {
+                "available": True,
+                "language": "none",
+                "interpreter": "rvmc-agent-68k (Retro68 C on MacTCP) — no shell, no interpreter",
+                "note": (
+                    "System 7 (68k). guest_run/launch_probe `command` = a classic colon path "
+                    "('Macintosh HD:Folder:App' or 'CD Name:Projector'), opened like a Finder "
+                    "double-click (run_app). guest_python is not available. Drive the GUI with "
+                    "guest_click (absolute x,y) and guest_send_keys (^ = Command). Files via "
+                    "guest_read_file/guest_write_file; list_windows is per process."
+                ),
+            }
         if os_label.startswith(("mac-os-9", "macos9", "mac-os", "system-7", "system-8")):
             return {
                 "available": True,
@@ -612,186 +656,171 @@ class ResearchController:
             "note": "Modern CPython in-guest (no legacy syntax floor).",
         }
 
-    # WinINET/IE per-user proxy lives here; ProxyEnable=1 + ProxyServer=host:port.
-    _WININET_KEY = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings"
-
-    def router_apply_guest_proxy(self, instance_id: str, *, by: str = "?") -> dict:
-        """Point the guest at the FRONT-DOOR ROUTER (gateway:router_port) instead of wbc — the
-        P2 cutover. Reuses the whole WinINET/netsh apply; the router serves the plugin directly
-        (method+body native) and falls through to wbc-as-a-rung for archive content. Reversible:
-        call wbc_apply_guest_proxy to point back at wbc."""
-        inst = self.registry.get_instance(instance_id)
-        gw = self.wbc.guest_gateway_for(inst.project_id)  # the project's own gateway when isolated
-        addr = f"{gw}:{int(getattr(self.config, 'router_gateway_port', 28080))}"
-        return self.wbc_apply_guest_proxy(instance_id, by=by, proxy_addr=addr)
-
-    def wbc_apply_guest_proxy(
-        self, instance_id: str, *, by: str = "?", proxy_addr: str | None = None
-    ) -> dict:
-        """Point the running guest's browser/system proxy at this project's wbc proxy
-        (the guest-reachable <gateway>:<hostport> address), or at ``proxy_addr`` when given
-        (the router front door — see router_apply_guest_proxy). Idempotent. Best-effort on
-        the WinHTTP leg (some guests refuse netsh); the WinINET leg is the one IE/most
-        legacy browsers honour."""
-        inst = self.require_cap(instance_id, Capability.CONFIGURE_PROXY)
-        pid = inst.project_id
-        # Gateway, not archiving: the guest proxy is valid whenever the project needs a gateway
-        # (a backend-shim plugin present OR archiving on) — a plugin-only artwork still routes here.
-        if not self.wbc.gateway_needed(pid):
-            raise RuntimeError(
-                "wbc gateway is not needed for this project (no plugin, archiving off)"
-            )
-        addr = proxy_addr or self.wbc.guest_proxy_addr(pid)  # host:port (router override optional)
-        # Bypass the project's OWN gateway (webstore/vmctl.local live there): swap the shared
-        # virbr0 gateway in the configured bypass for this project's gateway when isolated
-        # (a no-op string replace on the shared net).
-        bypass = self.wbc.proxy_bypass.replace(
-            self.wbc.guest_gateway, self.wbc.guest_gateway_for(pid)
-        )
-        applied: dict = {"proxy": addr, "os": self._base_os(inst)}
-        if self._is_windows(inst):
-            k = self._WININET_KEY
-            self.guest_call(
-                instance_id, "reg_write", key=k, name="ProxyEnable", value="1", type="REG_DWORD"
-            )
-            self.guest_call(
-                instance_id, "reg_write", key=k, name="ProxyServer", value=addr, type="REG_SZ"
-            )
-            self.guest_call(
-                instance_id, "reg_write", key=k, name="ProxyOverride", value=bypass, type="REG_SZ"
-            )
-            applied["wininet"] = True
-            # Tell WinINET the proxy settings changed + refresh, so a process that
-            # already opened a WinINET handle (a browser launched BEFORE apply) picks
-            # up the new proxy without a restart. Best-effort (guest CPython 3.4 has
-            # ctypes). INTERNET_OPTION_SETTINGS_CHANGED=39, INTERNET_OPTION_REFRESH=37.
-            try:
-                self.guest_call(
-                    instance_id,
-                    "python",
-                    code=(
-                        "import ctypes\n"
-                        "w=ctypes.windll.wininet\n"
-                        "w.InternetSetOptionW(0,39,0,0)\n"
-                        "w.InternetSetOptionW(0,37,0,0)\n"
-                    ),
-                    timeout=20,
-                )
-                applied["wininet_refresh"] = True
-            except Exception as e:
-                applied["wininet_refresh_error"] = str(e)
-            # WinHTTP (system services / non-WinINET clients). Best-effort.
-            try:
-                r = self.guest_call(
-                    instance_id,
-                    "run_shell",
-                    command=f'netsh winhttp set proxy {addr} "{bypass}"',
-                    timeout=20,
-                )
-                applied["winhttp"] = r.get("result")
-            except Exception as e:
-                applied["winhttp_error"] = str(e)
-        else:
-            # Linux guest: set a system-wide env profile + GNOME gsettings (best-effort).
-            url = f"http://{addr}/"
-            no_proxy = bypass.replace(";", ",").replace("<local>", "127.0.0.0/8")
-            sh = (
-                f'printf "http_proxy={url}\\nhttps_proxy={url}\\n'
-                f'HTTP_PROXY={url}\\nHTTPS_PROXY={url}\\nno_proxy={no_proxy}\\n" '
-                f"> /etc/profile.d/wbc-proxy.sh 2>/dev/null; "
-                f'gsettings set org.gnome.system.proxy mode "manual" 2>/dev/null; '
-                f'gsettings set org.gnome.system.proxy.http host "{self.wbc.guest_gateway_for(pid)}" 2>/dev/null; '
-                f"gsettings set org.gnome.system.proxy.http port {self.wbc.host_port(pid)} 2>/dev/null; "
-                f'gsettings set org.gnome.system.proxy.https host "{self.wbc.guest_gateway_for(pid)}" 2>/dev/null; '
-                f"gsettings set org.gnome.system.proxy.https port {self.wbc.host_port(pid)} 2>/dev/null; "
-                f"echo done"
-            )
-            r = self.guest_call(instance_id, "run_shell", command=sh, timeout=20)
-            applied["linux"] = r.get("result")
-        # If https MITM is on for this project, also install the proxy's root CA so
-        # https sites validate with no warning. Best-effort: never block proxy apply.
-        if self.wbc.get_config(pid).get("https", True):
-            try:
-                applied["ca"] = self.wbc_install_guest_ca(instance_id, by=by)
-            except Exception as e:
-                applied["ca_error"] = str(e)
-        # Transparent intercept for raw-socket period clients (Director net Xtras,
-        # Flash, Java) that ignore the WinINET proxy set above: redirect this guest's
-        # tcp :80 to the wbc proxy at the host firewall. Opt-in per project. Best-effort.
-        if self.wbc.get_config(pid).get("transparent", False):
-            try:
-                ip = self.backend(inst.domain_name).guest_ip()
-                # DNAT target = the project's own gateway when isolated (the guest can only
-                # route to its own /24), else the shared gateway.
-                applied["transparent"] = self.transparent.apply(
-                    ip, instance_id, gateway=self.wbc.guest_gateway_for(pid)
-                )
-            except Exception as e:
-                applied["transparent_error"] = str(e)
-        # DNS door: seed this project's baked hostnames (autopsy network-config) as
-        # gateway-pointing dnsmasq records so a hostname-baked artwork resolves to the
-        # gateway → transparent door → the ladder. Best-effort; no contract = no-op.
-        try:
-            applied["dns_door"] = self.dns_door.apply(pid)
-        except Exception as e:
-            applied["dns_door_error"] = str(e)
-        self._audit(by, "wbc_proxy_apply", instance_id, project=pid, proxy=addr)
-        return {"applied": True, **applied}
-
-    def wbc_clear_guest_proxy(self, instance_id: str, *, by: str = "?") -> dict:
-        """Turn the guest's browser/system proxy back off (the counterpart to apply)."""
-        inst = self.require_cap(instance_id, Capability.CONFIGURE_PROXY)
-        pid = inst.project_id
-        if self._is_windows(inst):
-            k = self._WININET_KEY
-            self.guest_call(
-                instance_id, "reg_write", key=k, name="ProxyEnable", value="0", type="REG_DWORD"
-            )
-            with contextlib.suppress(Exception):
-                self.guest_call(
-                    instance_id, "run_shell", command="netsh winhttp reset proxy", timeout=20
-                )
-        else:
-            self.guest_call(
-                instance_id,
-                "run_shell",
-                command="rm -f /etc/profile.d/wbc-proxy.sh 2>/dev/null; "
-                'gsettings set org.gnome.system.proxy mode "none" 2>/dev/null; echo done',
-                timeout=20,
-            )
-        # drop the transparent-intercept DNAT for this guest (best-effort; tag-keyed
-        # so it clears even if the guest IP changed since apply).
-        with contextlib.suppress(Exception):
-            self.transparent.clear(instance_id)
-        # remove this project's DNS-door records (best-effort). Keyed per-project, so a
-        # shared hostname another live project needs is re-added by its idempotent apply.
-        with contextlib.suppress(Exception):
-            self.dns_door.clear(pid)
-        self._audit(by, "wbc_proxy_clear", instance_id, project=pid)
-        return {"cleared": True}
+    # Past this wait for the guest agent the post-start auto-config audits
+    # ``wbc_autoconfig_waiting`` once and keeps waiting: a Win10 clone's first boot took > 600 s.
+    _WBC_AUTOCONFIG_WINDOW: ClassVar[float] = 300.0
+    # guest-side tries once the agent answers (an install that fails with the agent up)
+    _WBC_AUTOCONFIG_TRIES: ClassVar[int] = 3
 
     def _wbc_autoconfig_instance(self, instance_id: str) -> None:
-        """If the instance's project has wbc enabled + auto_proxy on, point the guest
-        at the proxy. Best-effort + non-fatal: the guest agent may not be up yet (the
-        start path calls this opportunistically; the UI/REST can re-apply on demand)."""
+        """The guest side of the gateway for a guest whose agent is already up (wbc enable on a
+        running VM): install the project CA. Boot paths use
+        :meth:`_wbc_autoconfig_after_start`. Failures are logged + audited, never raised."""
+        actions: tuple[str, ...] = ()
         try:
+            actions = self._wbc_prepare(instance_id)
+            self._wbc_guest_sync(instance_id, actions)
+        except Exception as e:
+            self._wbc_autoconfig_failed(instance_id, actions, e)
+
+    def _wbc_prepare(self, instance_id: str) -> tuple[str, ...]:
+        """Host side of the auto-config, no guest call: bring the gateway up if the project needs
+        it (a backend-shim plugin OR archiving), sync the capture rules, and return what the guest
+        needs: ``"ca"`` (the gateway MITMs https, the guest must trust its CA)."""
+        inst = self.registry.get_instance(instance_id)
+        if self._is_process(inst):
+            return ()
+        pid = inst.project_id
+        actions: list[str] = []
+        if self.wbc.gateway_needed(pid):
+            self.wbc.ensure_gateway(pid)
             inst = self.registry.get_instance(instance_id)
-            pid = inst.project_id
-            # Bring the guest gateway up if this project needs it — a backend-shim PLUGIN present
-            # OR archiving enabled — then point the guest at it. So a plugin-only artwork's backend
-            # is reachable with NO "enable archiving" step (gateway decoupled from archiving).
-            if self.wbc.gateway_needed(pid):
-                self.wbc.ensure_gateway(pid)
-                if self.wbc.get_config(pid).get("auto_proxy", True):
-                    # router_primary: point the guest at the front-door router (L0 plugin → L1
-                    # proxy ladder); wbc becomes a fetch rung the router calls. Else keep the
-                    # guest on wbc directly (additive coexistence during cutover).
-                    if getattr(self.config, "router_primary", False):
-                        self.router_apply_guest_proxy(instance_id, by="auto")
-                    else:
-                        self.wbc_apply_guest_proxy(instance_id, by="auto")
-        except Exception:
-            pass
+            if self.wbc.get_config(pid).get("https", True) and self.has_cap(
+                inst, Capability.INSTALL_CA
+            ):
+                actions.append("ca")
+        self._transparent_sync(pid)
+        return tuple(actions)
+
+    def _wbc_guest_sync(self, instance_id: str, actions: tuple[str, ...]) -> None:
+        if "ca" in actions:
+            self.wbc_install_guest_ca(instance_id, by="auto")
+
+    def _wbc_autoconfig_failed(
+        self, instance_id: str, actions: tuple[str, ...], err: Exception
+    ) -> None:
+        import logging
+
+        logging.getLogger(__name__).warning(
+            "wbc auto-config (%s) failed for %s: %s",
+            ",".join(actions) or "gateway",
+            instance_id,
+            err,
+        )
+        name = "wbc_ca_install_failed" if "ca" in actions else "wbc_gateway_failed"
+        pid = None
+        with contextlib.suppress(Exception):
+            pid = self.registry.get_instance(instance_id).project_id
+        self._audit("auto", name, instance_id, project=pid, error=str(err)[:300])
+
+    def _wbc_autoconfig_after_start(self, instance_id: str) -> threading.Thread:
+        """Post-start auto-config, off the start call: bring the gateway up, then wait for the
+        guest agent with no time cap (backoff 2 s doubling to 30 s) and install the project CA
+        (idempotent). A fixed 300 s window missed a Win10 clone's
+        first boot (2026-10-16, ``wbc_ca_install_failed``, CA only after a restart). Past
+        ``_WBC_AUTOCONFIG_WINDOW`` without agent: ``wbc_autoconfig_waiting`` is audited once.
+        With the agent up, a failing sync is retried ``_WBC_AUTOCONFIG_TRIES`` times, then
+        audited (``wbc_ca_install_failed``). A newer start, a stop
+        of the same instance or its deletion ends this thread."""
+        token = object()
+        self._wbc_autoconfig_tokens[instance_id] = token
+
+        def _run() -> None:
+            actions: tuple[str, ...] = ()
+            try:
+                actions = self._wbc_prepare(instance_id)
+            except Exception as e:
+                self._wbc_autoconfig_failed(instance_id, (), e)
+                return
+            if not actions:
+                return
+            waiting_since = time.monotonic()
+            warned = False
+            tries = 0
+            delay = 2.0
+            while self._wbc_autoconfig_tokens.get(instance_id) is token:
+                try:
+                    # agent up? (guest_call: retries, unlike a bare ping)
+                    self.guest_call(instance_id, "hello", _timeout=4)
+                except Exception as e:
+                    try:
+                        pid = self.registry.get_instance(instance_id).project_id
+                    except Exception:
+                        return  # instance deleted meanwhile
+                    if (
+                        not warned
+                        and time.monotonic() - waiting_since > self._WBC_AUTOCONFIG_WINDOW
+                    ):
+                        warned = True
+                        self._audit(
+                            "auto",
+                            "wbc_autoconfig_waiting",
+                            instance_id,
+                            project=pid,
+                            actions=list(actions),
+                            error=str(e)[:300],
+                        )
+                else:
+                    try:
+                        self._wbc_guest_sync(instance_id, actions)
+                        self._wbc_autoconfig_tokens.pop(instance_id, None)
+                        return
+                    except Exception as e:
+                        # the agent went away between probe and sync (or the lease lookup
+                        # flapped): keep waiting, only a guest-side failure counts as a try
+                        if _agent_unreachable(e):
+                            time.sleep(delay)
+                            delay = min(delay * 2, 30.0)
+                            continue
+                        tries += 1
+                        if tries >= self._WBC_AUTOCONFIG_TRIES:
+                            self._wbc_autoconfig_failed(instance_id, actions, e)
+                            self._wbc_autoconfig_tokens.pop(instance_id, None)
+                            return
+                time.sleep(delay)
+                delay = min(delay * 2, 30.0)
+
+        t = threading.Thread(target=_run, name=f"wbc-autoconfig-{instance_id}", daemon=True)
+        t.start()
+        return t
+
+    def wbc_autoconfig_resume(self) -> list[str]:
+        """rvmc start: a restart ends every pending post-start auto-config thread, so a guest
+        that booted across a deploy never got the CA (2026-10-16). Restart the thread for each
+        running instance whose last CA record is not a successful ``wbc_ca_install`` (none yet,
+        or a failure: the retry on the next rvmc start). The trust store lives in the overlay,
+        so an instance that once got the CA keeps it. Returns the instance ids resumed."""
+        last: dict[str, str] = {}
+        with contextlib.suppress(OSError), (Path(self.config.state_dir) / "audit.log").open() as f:
+            for line in f:
+                if "wbc_ca_install" not in line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if str(rec.get("action", "")).startswith("wbc_ca_install"):
+                    last[str(rec.get("target"))] = rec["action"]
+        resumed = []
+        for inst in self.registry.list_instances():
+            if self._is_process(inst):
+                continue
+            if last.get(inst.id) == "wbc_ca_install" or inst.id in self._wbc_autoconfig_tokens:
+                continue
+            try:
+                running = (self.backend(inst.domain_name).state() or "").strip().lower()
+            except Exception:
+                continue
+            if running == "running":
+                self._wbc_autoconfig_after_start(inst.id)
+                resumed.append(inst.id)
+        return resumed
+
+    def _after_start(self, inst, be) -> None:
+        """Shared tail of every boot path (create, power start, restart)."""
+        self._set_token(inst, be)
+        if not isinstance(be, ProcessBackend):
+            self._wbc_autoconfig_after_start(inst.id)
 
     # --- install the MITM root CA into the guest's trust stores ----------
     # marc's "drop a cert all systems trust": the proxy MITMs https with a per-stack
@@ -807,28 +836,49 @@ class ResearchController:
 
         inst = self.require_cap(instance_id, Capability.INSTALL_CA)
         pid = inst.project_id
-        if not self.wbc.is_enabled(pid):
-            raise RuntimeError("wbc is not enabled for this project")
+        # gateway, not archiving: a plugin-only project runs the same MITM proxy
+        if not self.wbc.gateway_needed(pid):
+            raise RuntimeError(
+                "wbc gateway is not needed for this project (no plugin, archiving off)"
+            )
         pem = self.wbc.ca_cert_pem(pid)
         if not pem:
             raise RuntimeError("MITM CA not generated yet (start the wbc stack first)")
         der = _ssl.PEM_cert_to_DER_cert(pem.decode("ascii", "replace"))
         out: dict = {"os": self._base_os(inst)}
+        mod = self._guest_module(inst)
         if self._is_windows(inst):
-            out.update(self._install_ca_windows(instance_id, pem, der))
+            out.update(
+                self._install_ca_windows(instance_id, pem, der, self.wbc.ca_cert_pem(pid, "sha1"))
+            )
+        elif isinstance(mod, MacOSXModule):
+            # System keychain via `security add-trusted-cert`; Safari reads it, no browser store
+            out["root_store"] = self._install_ca_mac(instance_id, pem)
+            sha1 = self.wbc.ca_cert_pem(pid, "sha1")
+            if sha1:
+                out["root_store_sha1"] = self._install_ca_mac(instance_id, sha1)
+            # a refused keychain write (10.6 agent without root) is a failure the post-start
+            # retry and the audit must see, not a "wbc_ca_install" with ok: false inside
+            failed = {k: out[k] for k in ("root_store", "root_store_sha1") if k in out}
+            failed = {k: v for k, v in failed.items() if not (v or {}).get("ok")}
+            if failed:
+                raise RuntimeError(f"Mac OS X keychain trust failed: {failed}"[:300])
         else:
-            out.update(self._install_ca_linux(instance_id, pem))
+            out.update(self._install_ca_linux(instance_id, pem, self.wbc.ca_cert_pem(pid, "sha1")))
         self._audit(
             by,
             "wbc_ca_install",
             instance_id,
             project=pid,
-            **{k: out.get(k) for k in ("root_store", "firefox")},
+            **{k: out.get(k) for k in ("root_store", "root_store_sha1", "firefox")},
         )
         return {"installed": True, **out}
 
-    def _install_ca_windows(self, instance_id: str, pem: bytes, der: bytes) -> dict:
+    def _install_ca_windows(
+        self, instance_id: str, pem: bytes, der: bytes, sha1_pem: bytes | None = None
+    ) -> dict:
         import base64
+        import ssl as _ssl
 
         res: dict = {}
         # 1) drop the cert files in the guest (PEM + DER) for reference/repair.
@@ -836,49 +886,102 @@ class ResearchController:
             instance_id,
             "write_file",
             path=r"C:\rvmc\wbc-ca.crt",
-            content=base64.b64encode(pem).decode(),
-            base64=True,
+            payload=pem,
+            truncate=True,
         )
         self.guest_call(
             instance_id,
             "write_file",
             path=r"C:\rvmc\wbc-ca.der",
-            content=base64.b64encode(der).decode(),
-            base64=True,
+            payload=der,
+            truncate=True,
         )
         # 2) add to the Windows ROOT store via crypt32 (works on XP — no certutil).
-        der_b64 = base64.b64encode(der).decode()
-        script = _WIN_CA_INSTALL_PY.replace("__DER_B64__", der_b64)
-        r = self.guest_call(instance_id, "python", code=script, timeout=40)
-        res["root_store"] = r.get("result") or {}
-        # 3) Firefox: enterprise-roots via AutoConfig (FF reads the Windows root store).
-        res["firefox"] = self._install_ca_firefox_win(instance_id)
+        script = _WIN_CA_INSTALL_PY.replace("__DER_B64__", base64.b64encode(der).decode())
+        res["root_store"] = self._win_guest_py(instance_id, script, 40)
+        # 2b) the SHA-1 root too: the project cert profile may mint SHA-1 leaves (2000, XP<SP3, 98)
+        if sha1_pem:
+            self.guest_call(
+                instance_id,
+                "write_file",
+                path=r"C:\rvmc\wbc-ca-sha1.crt",
+                payload=sha1_pem,
+                truncate=True,
+            )
+            sha1_der = _ssl.PEM_cert_to_DER_cert(sha1_pem.decode("ascii", "replace"))
+            script = _WIN_CA_INSTALL_PY.replace("__DER_B64__", base64.b64encode(sha1_der).decode())
+            res["root_store_sha1"] = self._win_guest_py(instance_id, script, 40)
+        # 3) WinINET: TLS 1.0 on (IE6 ships SSL2/3 only; the MITM proxy speaks TLS 1.0+).
+        #    Firefox (enterprise roots + its own NSS import) follows in _wbc_apply_guest_firefox.
+        res["secure_protocols"] = self._win_guest_py(instance_id, _WIN_SECURE_PROTOCOLS_PY, 20)
         return res
 
-    def _install_ca_firefox_win(self, instance_id: str) -> dict:
-        """Enable security.enterprise_roots.enabled in Firefox (52 ESR has no
-        policies.json) via an AutoConfig dropped into the install dir, plus a user.js
-        in every profile. After this Firefox trusts the Windows root store."""
-        r = self.guest_call(instance_id, "python", code=_WIN_FF_AUTOCONFIG_PY, timeout=40)
-        return r.get("result") or {}
+    def _win_guest_py(self, instance_id: str, code: str, timeout: int) -> dict:
+        """Run a guest script that prints ``RVMC_OK`` on success; anything else (non-zero exit,
+        timeout, a traceback such as win98's ``No module named json``) raises, so the CA
+        install is audited as failed instead of ``wbc_ca_install`` (2026-10-16)."""
+        r = (
+            self.guest_call(instance_id, "run_script", lang="python", code=code, timeout=timeout).kv
+            or {}
+        )
+        out = str(r.get("stdout") or "")
+        if r.get("exit") != "0" or "RVMC_OK" not in out:
+            err = (str(r.get("stderr") or "").strip().splitlines() or [out.strip()])[-1:]
+            raise RuntimeError(f"guest script failed (exit {r.get('exit')}): {' '.join(err)}"[:300])
+        return r
 
-    def _install_ca_linux(self, instance_id: str, pem: bytes) -> dict:
-        import base64
+    def _install_ca_mac(self, instance_id: str, pem: bytes) -> dict:
+        import hashlib
+
+        path = "/tmp/rvmc_ca.pem"
+        self.guest_call(instance_id, "write_file", path=path, payload=pem, truncate=True)
+        inst = self.registry.get_instance(instance_id)
+        if self._base_os(inst) == "mac-os-x-tiger":
+            anchors = "/System/Library/Keychains/X509Anchors"
+            bundle = "/usr/share/curl/curl-ca-bundle.crt"
+            body = "".join(
+                ln for ln in pem.decode("ascii").splitlines() if ln and not ln.startswith("-----")
+            )
+            marker = "# vmctl-ca " + hashlib.sha256(body.encode()).hexdigest()[:16]
+            cmd = (
+                f"if security find-certificate -a -p {anchors} | tr -d '\\n' "
+                f"| grep -qF '{body}'; then echo present; "
+                f"else certtool i {path} k={anchors}; fi && "
+                f"if [ -f {bundle} ] && ! grep -qF '{marker}' {bundle}; then "
+                f"{{ echo; echo '{marker}'; cat {path}; }} >> {bundle}; fi"
+            )
+            store = "X509Anchors"
+        else:
+            cmd = (
+                'S=; [ "$(id -u)" = 0 ] || S="sudo -n"; '
+                "$S /usr/bin/security add-trusted-cert -d -r trustRoot "
+                f"-k /Library/Keychains/System.keychain {path}"
+            )
+            store = "System.keychain"
+        result = self.guest_call(instance_id, "run_shell", cmd=cmd, timeout=60).kv
+        return {"ok": result.get("exit") == "0", "store": store, **result}
+
+    def _install_ca_linux(
+        self, instance_id: str, pem: bytes, sha1_pem: bytes | None = None
+    ) -> dict:
 
         # system trust store (Debian/Ubuntu): /usr/local/share/ca-certificates + update.
-        self.guest_call(
-            instance_id,
-            "write_file",
-            path="/usr/local/share/ca-certificates/wbc-mitm-ca.crt",
-            content=base64.b64encode(pem).decode(),
-            base64=True,
-        )
+        # Both roots, like Windows/OS X: the project cert profile may mint SHA-1 leaves.
+        for name, data in (("wbc-mitm-ca.crt", pem), ("wbc-mitm-ca-sha1.crt", sha1_pem)):
+            if data:
+                self.guest_call(
+                    instance_id,
+                    "write_file",
+                    path=f"/usr/local/share/ca-certificates/{name}",
+                    payload=data,
+                    truncate=True,
+                )
         r = self.guest_call(
-            instance_id, "run_shell", command="update-ca-certificates 2>&1 || true", timeout=30
+            instance_id, "run_shell", cmd="update-ca-certificates 2>&1 || true", timeout=30
         )
         # Firefox enterprise roots (modern FF reads the system store on Linux too).
-        ff = self.guest_call(instance_id, "run_shell", command=_LINUX_FF_ENTERPRISE_SH, timeout=30)
-        return {"root_store": r.get("result"), "firefox": ff.get("result")}
+        ff = self.guest_call(instance_id, "run_shell", cmd=_LINUX_FF_ENTERPRISE_SH, timeout=30)
+        return {"root_store": r.kv, "firefox": ff.kv}
 
     # wbc config (target date / speed / access / live-fallback) — question 2/3
     def wbc_get_config(self, project_id: str) -> dict:
@@ -894,9 +997,11 @@ class ResearchController:
         self.registry.get_project(project_id)
         return self.wbc.list_warcs(project_id)
 
-    def wbc_add_warc(self, project_id: str, filename: str, data: bytes, by: str) -> dict:
+    def wbc_add_warc(self, project_id: str, filename: str, fileobj, by: str) -> dict:
         self.registry.get_project(project_id)
-        return self.wbc.add_warc(project_id, filename, data, by=by)
+        return self.wbc.add_warc(
+            project_id, filename, fileobj, by=by, max_bytes=self._files_max_bytes()
+        )
 
     def wbc_remove_warc(self, project_id: str, warc_id: str) -> dict:
         self.registry.get_project(project_id)
@@ -928,30 +1033,162 @@ class ResearchController:
 
     def wbc_enable_all(self) -> list[dict]:
         """Enable the wbc for ALL existing projects (each its own instance)."""
-        return self.wbc.enable_all([p.id for p in self.list_projects()])
+        pids = [p.id for p in self.list_projects()]
+        r = self.wbc.enable_all(pids)
+        self.transparent_sync_all(pids)
+        return r
 
     def wbc_disable_all(self, purge: bool = False) -> list[dict]:
-        return self.wbc.disable_all([p.id for p in self.list_projects()], purge=purge)
+        pids = [p.id for p in self.list_projects()]
+        r = self.wbc.disable_all(pids, purge=purge)
+        self.transparent_sync_all(pids)
+        return r
+
+    def transparent_sync_all(self, pids: list[str] | None = None) -> dict[str, dict]:
+        """:meth:`_transparent_sync` for every project (default: all) — the rvmc start path
+        and the stack-wide wbc switches. Rules follow the RUNNING stack; this does not start
+        stacks: a gateway comes up with the project's next VM start (ensure_gateway), and
+        starting every project's stack plus its net here would boot work nobody asked for."""
+        if pids is None:
+            pids = [p.id for p in self.list_projects()]
+        return {pid: self._transparent_sync(pid) for pid in pids}
 
     def agent_sock_path(self, domain_name: str) -> Path:
         return self.agent_sock_dir / f"{domain_name}.sock"
 
-    # --- helpers ----------------------------------------------------------
-    def catalog(self) -> Catalog:
-        return load_catalog(self.config.catalog_path)
+    def _unlink_agent_socks(self, domain_name: str, be) -> None:
+        """Remove the domain's agent socket files (``<domain>.sock`` and the ``<domain>.N.sock``
+        lanes) once the domain is not running. QEMU unlinks them only in
+        their own lifetime, so a crash, host reboot or undefine left them behind (27 orphans on
+        the box, 2026-10-31). A running domain keeps its files: QEMU would hold the fd while
+        the path is gone and every connect would fail until the next restart."""
+        with contextlib.suppress(Exception):
+            if be.is_running():
+                return
+        pat = re.compile(re.escape(domain_name) + r"(\.\d+)?\.sock")
+        for p in self.agent_sock_dir.glob(f"{domain_name}*.sock"):
+            if pat.fullmatch(p.name):
+                p.unlink(missing_ok=True)
 
-    def backend(self, domain_name: str) -> LibvirtBackend:
+    # --- helpers ----------------------------------------------------------
+    _catalog_cache: tuple[tuple, Catalog] | None = None
+
+    def catalog(self) -> Catalog:
+        """The parsed catalog, re-read only when catalog.yaml or a work catalog changes
+        (instance_view asks for it ~8 times per VM on every poll)."""
+        path = self.config.catalog_path
+        work_dir = self.config.work_catalog_dir
+        stamp = tuple(
+            (str(p), os.stat(p).st_mtime_ns) for p in (path, *work_catalog_files(work_dir))
+        )
+        c = self._catalog_cache
+        if c is None or c[0] != stamp:
+            c = self._catalog_cache = (stamp, load_catalog(path, work_dir))
+        return c[1]
+
+    def _libvirt_states(self) -> dict[str, str] | None:
+        """domain name -> state from ONE ``virsh list --all`` (the per-instance ``domstate``
+        is a process spawn per VM per poll). None when virsh is unavailable."""
+        try:
+            p = subprocess.run(
+                ["virsh", "-c", self.config.libvirt_uri, "list", "--all"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                env={**os.environ, "LC_ALL": "C", "LANG": "C"},
+            )
+        except Exception:
+            return None
+        if p.returncode != 0:
+            return None
+        states = {}
+        for line in p.stdout.splitlines()[2:]:  # header + rule, then " Id  Name  State"
+            parts = line.split(None, 2)
+            if len(parts) == 3:
+                states[parts[1]] = parts[2].strip()
+        return states
+
+    def q800_dir(self, domain_name: str) -> Path:
+        """Per-instance dir of a q800 (process-backend) instance: definition, PRAM overlay,
+        QMP/serial sockets, qemu.log. Its presence is what marks a domain as q800."""
+        return Path(self.config.state_dir) / "q800" / domain_name
+
+    def process_dir(self, domain_name: str) -> Path:
+        return Path(self.config.state_dir) / "process" / domain_name
+
+    def _is_process(self, inst) -> bool:
+        return (self.process_dir(inst.domain_name) / "process.json").exists()
+
+    def _undefine_backend(self, be) -> None:
+        if isinstance(be, ProcessBackend):
+            if be.is_running():
+                raise BackendError("stop the process before removing its instance directory")
+            shutil.rmtree(be.instance_dir)
+        else:
+            be.undefine()
+
+    def backend(self, domain_name: str) -> Any:
+        """LibvirtBackend, or a process backend selected by its persisted definition.
+        Q800Backend handles m68k (libvirt refuses it, research/70c §7.1); ProcessBackend
+        handles process.json. All satisfy VMBackend."""
+        pdir = self.process_dir(domain_name)
+        if (pdir / "process.json").exists():
+            return ProcessBackend(domain_name, instance_dir=pdir)
+        qdir = self.q800_dir(domain_name)
+        if (qdir / "instance.json").exists():
+            return Q800Backend(domain_name, instance_dir=qdir, settings=self.mac_settings)
         return LibvirtBackend(domain_name, uri=self.config.libvirt_uri)
+
+    def _is_q800(self, inst) -> bool:
+        return (self.q800_dir(inst.domain_name) / "instance.json").exists()
+
+    def _is_mac68k(self, inst) -> bool:
+        """68k classic Mac (System 7, rvmc-agent-68k): no interpreter, no shell."""
+        try:
+            arch = (self.catalog().get(inst.base_id).hw.arch or "").lower()
+        except Exception:
+            return False
+        return arch in ("m68k", "68k")
 
     def _be(self, instance_id: str):
         inst = self.registry.get_instance(instance_id)
         return inst, self.backend(inst.domain_name)
 
-    def _set_token(self, inst: VMInstance, be: LibvirtBackend) -> str | None:
+    def _set_token(self, inst: VMInstance, be: Any) -> str | None:
         vnc = be.vnc_endpoint()
-        if vnc:
-            return self.vnc.set_token(inst.id, vnc[0], vnc[1])
-        return None
+        if not vnc:
+            return None
+        gain = (
+            1.0
+            if isinstance(be, ProcessBackend)
+            else getattr(self._guest_module(inst), "abs_pointer_gain", 1.0)
+        )
+        if gain != 1.0:
+            # noVNC pointer events must land where the user clicks: route the screen
+            # token through a relay that divides the guest's tablet gain out (Tiger).
+            vnc = ("unix_socket", str(self._gain_relay(inst.id, tuple(vnc), gain).path))
+        return self.vnc.set_token(inst.id, vnc[0], vnc[1])
+
+    def _gain_relay(self, iid: str, upstream, gain: float):
+        from .vnc_gain_relay import GainRelay
+        from .vnc_input import RfbPointer
+
+        def fb_size(ep):
+            with RfbPointer(ep[0], ep[1]) as p:
+                return p.width, p.height
+
+        with self._gain_relays_lock:
+            r = self._gain_relays.get(iid)
+            if r is None or r.gain != gain:
+                if r:
+                    r.close()
+                d = Path(self.config.state_dir) / "vnc-relay"
+                d.mkdir(parents=True, exist_ok=True)
+                # ponytail: relays live until rvmc restarts (one idle unix socket per
+                # Tiger instance ever viewed); close on instance delete if that matters.
+                r = self._gain_relays[iid] = GainRelay(d / f"{iid}.sock", upstream, gain, fb_size)
+            r.upstream = upstream  # a restart can move the VNC port
+            return r
 
     # --- projects ---------------------------------------------------------
     def create_project(self, project_id: str) -> Project:
@@ -982,7 +1219,6 @@ class ResearchController:
         including the immutable original — leaving ZERO on disk. The
         container/network/route are torn down either way."""
         import logging
-        import shutil
 
         log = logging.getLogger(__name__)
 
@@ -1004,15 +1240,25 @@ class ResearchController:
                 f"project {pid!r} not deleted: {len(failed)} instance(s) failed to destroy "
                 f"({', '.join(failed)}) — the domains are still tracked; retry once libvirt responds"
             )
+        # API tokens first, fail-closed: a re-created pid must not inherit them.
+        revoked_tokens = self.mcp_access_tokens.revoke_project(pid)
         self.registry.delete_project(pid)
 
-        # Authentik: detach provider, delete app/binding + proj-<pid>(-admin) groups.
+        # Authentik: delete the proj-<pid>(-admin) groups. Best-effort, but a failure is
+        # surfaced in the result so a leftover group is visible, not silent.
+        authentik_res: dict
         try:
             from .authentik import client_from_config
 
-            client_from_config(self.config).remove_project_access(pid)
+            authentik_res = client_from_config(self.config).remove_project_access(pid)
         except Exception as e:
-            log.warning("authentik remove_project_access(%s) during delete: %s", pid, e)
+            authentik_res = {"ok": False, "reason": "exception", "detail": str(e)}
+        # unconfigured (local mode) is not a cleanup failure
+        authentik_failed = not authentik_res.get("ok") and (
+            authentik_res.get("reason") != "authentik-not-configured"
+        )
+        if authentik_failed:
+            log.warning("authentik remove_project_access(%s) during delete: %s", pid, authentik_res)
 
         # OWUI: drop the VMCTL_<PID> tool-server (restart so it disappears live).
         try:
@@ -1022,12 +1268,23 @@ class ResearchController:
 
         # wbc gateway stack: up whenever the project needs a gateway (plugin present OR
         # archiving on), so tear it down on that condition — not just archiving.
-        # On purge we also drop its redis cache volume. Best-effort.
+        # On purge we also drop its redis cache volume. Best-effort, but a failure is
+        # surfaced in the result (leftover container/net/route), like Authentik below.
+        # The compose file is the trace of a stack that was ever brought up: a project that
+        # no longer needs a gateway (wbc off, global shim no longer counted) may still run one.
+        wbc_res: dict = {"ok": True}
         try:
-            if self.wbc.gateway_needed(pid):
-                self.wbc.down(pid, purge=purge)
+            if self.wbc.gateway_needed(pid) or self.wbc._compose_file(pid).exists():
+                wbc_res = self.wbc.down(pid, purge=purge)
         except Exception as e:
-            log.warning("wbc.down(%s) during delete: %s", pid, e)
+            wbc_res = {"ok": False, "error": str(e)}
+        if not wbc_res.get("ok"):
+            log.warning("wbc.down(%s) during delete: %s", pid, wbc_res)
+        self.transparent.clear_project(pid)  # tag-keyed; never raises
+        try:
+            self.wbc.forget(pid)
+        except Exception as e:
+            log.warning("wbc.forget(%s) during delete: %s", pid, e)
 
         # code-server workspace: tear down the container + config volume, detach
         # Traefik from the project network, drop the dynamic route. `down` keeps the
@@ -1062,13 +1319,28 @@ class ResearchController:
             for label, path in targets.items():
                 try:
                     if path.exists():
-                        shutil.rmtree(path)
+                        # Not plain rmtree: a promoted bundle on this drive is sealed read-only,
+                        # and rmtree cannot unlink out of a 0555 directory — it would leave the
+                        # bundle behind and report a warning instead of a purged drive.
+                        promotion.remove_sealed_tree(path)
                         purged.append(label)
                 except Exception as e:
                     log.warning("purge %s dir for %s failed: %s", label, pid, e)
 
-        self._audit(by, "delete_project", pid, purge=purge, purged=purged)
-        return {"deleted": pid, "purged": purge, "purged_dirs": purged}
+        self._audit(
+            by, "delete_project", pid, purge=purge, purged=purged, revoked_tokens=revoked_tokens
+        )
+        out = {
+            "deleted": pid,
+            "purged": purge,
+            "purged_dirs": purged,
+            "revoked_tokens": revoked_tokens,
+        }
+        if authentik_failed:
+            out["authentik_cleanup_failed"] = authentik_res
+        if not wbc_res.get("ok"):
+            out["wbc_cleanup_failed"] = wbc_res
+        return out
 
     def list_projects(self) -> list[Project]:
         return self.registry.list_projects()
@@ -1099,6 +1371,7 @@ class ResearchController:
             result["wbc"] = self.wbc.down(project_id, purge=purge)
         except Exception as e:
             result["wbc"] = {"ok": False, "error": str(e)}
+        result["transparent"] = self.transparent.clear_project(project_id)
         # Authentik per-project forward-auth (group/provider/app/binding + outpost).
         try:
             result["access"] = self.project_access_remove(project_id)
@@ -1383,6 +1656,15 @@ class ResearchController:
         return {**result, "block": prev["block"], "ip": prev["ip"], "domain": prev["domain"]}
 
     # --- front-door project resolution -----------------------------------
+    def _is_local_front_door(self, client_ip: str) -> bool:
+        """True for the host's own callers: loopback, and any project gateway address (the
+        transparent door relays a guest's request from the gateway it listens on). These are
+        the only sources allowed to reach a project gateway without being on that project's
+        net; each carries its own trust gate (the router's X-RVMC-Pid hint origin check)."""
+        if client_ip in ("127.0.0.1", "::1", "localhost"):
+            return True
+        return self.libvirt_nets.gateway_to_pid().get(client_ip) is not None
+
     def resolve_pid(self, client_ip: str, dest_ip: str | None = None) -> str | None:
         """Resolve the project a guest request belongs to, for every front-door service
         (router / webstore / transparent). On a per-project isolated net the DESTINATION
@@ -1400,26 +1682,169 @@ class ResearchController:
                 # project net (the host/loopback, or the transparent relay from the gateway) is
                 # left to the caller's own trust gate (e.g. the router's X-RVMC-Pid hint).
                 src_pid = self.libvirt_nets.resolve_pid(client_ip)
-                if src_pid is not None and src_pid != pid:
+                if src_pid != pid and not self._is_local_front_door(client_ip):
+                    # A source that resolves to a DIFFERENT project fails closed — and so does
+                    # one that resolves to NO project. The old check only rejected the first,
+                    # which left the legacy shared bridge wide open: a virbr0 guest
+                    # (192.168.122.x is on no project net, so src_pid is None) could dial a
+                    # foreign project gateway on the router/transparent port — which the
+                    # firewall explicitly accepts from virbr0 — and be served that project's
+                    # plugin and archive responses. Only the host itself (the transparent relay
+                    # dialing out from the gateway address, loopback) is exempt.
                     return None
                 return pid
         return self._ip_resolver.resolve(client_ip)
+
+    _process_clone_lock = threading.Lock()
+
+    def _process_display(self) -> tuple[int, int]:
+        # Stopped instances keep their endpoints so a later start cannot collide.
+        specs = [
+            ProcessSpec.model_validate_json(p.read_text())
+            for p in (Path(self.config.state_dir) / "process").glob("*/process.json")
+        ]
+        displays = {spec.display.split(".")[0] for spec in specs}
+        ports = {spec.vnc_port for spec in specs}
+        for display in range(80, 1000):
+            port = 5900 + display
+            if f":{display}" in displays or port in ports:
+                continue
+            if (
+                Path(f"/tmp/.X11-unix/X{display}").exists()
+                or Path(f"/tmp/.X{display}-lock").exists()
+            ):
+                continue
+            with socket.socket() as probe:
+                try:
+                    probe.bind(("127.0.0.1", port))
+                except OSError:
+                    continue
+            return display, port
+        raise RuntimeError("no free process display/VNC port")
 
     # --- instance lifecycle ----------------------------------------------
     def start_instance(self, project_id: str, base_id: str) -> VMInstance:
         if project_id not in self.registry.projects:
             raise KeyError(f"project {project_id!r} does not exist")
         base = self.catalog().get(base_id)
-        iid = uuid.uuid4().hex[:6]
+        iid = self._fresh_iid()
         domain = f"rvmc-{project_id}-{iid}"
-        # Net-isolation (task #23): when on, the guest joins its project's OWN isolated
-        # libvirt net (created here if absent) so it can never reach another project's
-        # guests; otherwise it stays on the shared `network`. The net name is the only
-        # per-project plumbing clone_base needs — the rest of the topology is derived.
-        network = self.config.network
+        kind = resolve_backend_kind(base)
+        if kind == PROCESS:
+            with self._process_clone_lock:
+                display, port = self._process_display()
+                pdir = self.process_dir(domain)
+                spec_path = self.registry.xml_dir / f"{domain}.process.json"
+                if pdir.exists() or spec_path.exists():
+                    raise RuntimeError(f"process instance already exists: {domain}")
+                try:
+                    overlay, xml = clone_process(
+                        base,
+                        catalog_dir=self.config.catalog_path.parent,
+                        domain_name=domain,
+                        instance_dir=pdir,
+                        display_num=display,
+                        vnc_port=port,
+                        spec_dir=self.registry.xml_dir,
+                    )
+                    be: Any = ProcessBackend(domain, instance_dir=pdir)
+                except Exception:
+                    shutil.rmtree(pdir, ignore_errors=True)
+                    spec_path.unlink(missing_ok=True)
+                    raise
+        elif kind == Q800:
+            # q800 process backend: thin disk overlay + per-instance PRAM overlay + a JSON
+            # definition in place of the domain XML (stored at xml_path, so destroy/rollback
+            # below clean it like any other clone).
+            # SLiRP user-net inside the base's pinned emulator container (hw.emulator_image_id):
+            # VNC/QMP/agent are unix sockets in the instance dir, no libvirt net.
+            try:
+                overlay, xml = clone_q800(
+                    base,
+                    catalog_dir=self.config.catalog_path.parent,
+                    domain_name=domain,
+                    overlays_dir=self.registry.overlays_dir,
+                    spec_dir=self.registry.xml_dir,
+                    instance_dir=self.q800_dir(domain),
+                    qemu_img=self.mac_settings.qemu_img_bin,
+                    settings=self.mac_settings,
+                )
+            except Exception:
+                shutil.rmtree(self.q800_dir(domain), ignore_errors=True)
+                with contextlib.suppress(FileNotFoundError):
+                    (self.registry.overlays_dir / f"{domain}.qcow2").unlink()
+                raise
+            be = Q800Backend(domain, instance_dir=self.q800_dir(domain), settings=self.mac_settings)
+        else:
+            # Net-isolation (task #23): when on, the guest joins its project's OWN isolated
+            # libvirt net (created here if absent) so it can never reach another project's
+            # guests; otherwise it stays on the shared `network`. The net name is the only
+            # per-project plumbing clone_base needs — the rest of the topology is derived.
+            network = self.config.network
+            if getattr(self.config, "per_project_net", False):
+                network = self._project_network(project_id)
+            overlay, xml = self._clone_libvirt(
+                base,
+                domain,
+                network,
+                ppc_bridge=self._ppc_bridge(project_id) if base.hw.arch == "ppc" else "",
+            )
+            be = self.backend(domain)
+        # Roll back on a failed define/start: nothing is registered yet, so a defined
+        # domain or the on-disk overlay/xml would otherwise be orphaned (invisible to
+        # delete_project's registry-driven reaping).
+        try:
+            if not isinstance(be, ProcessBackend):
+                be.define(str(xml))
+            self._default_audio(iid, be, base)  # hw.sound: browser audio from the first boot
+            be.start()
+        except Exception:
+            if isinstance(be, ProcessBackend):
+                be.stop()
+            with contextlib.suppress(Exception):
+                self._undefine_backend(be)
+            with contextlib.suppress(FileNotFoundError):
+                Path(overlay).unlink()
+            with contextlib.suppress(FileNotFoundError):
+                Path(xml).unlink()
+            self._unlink_aux_overlays(domain)
+            self._unlink_agent_socks(domain, be)
+            raise
+        return self._register_started(project_id, base_id, iid, domain, overlay, xml, be)
+
+    def _project_network(self, pid: str) -> str:
+        """The project's isolated libvirt net (created if absent) WITH its vmctl.local record.
+        webstore.ensure_dns only covers the nets active at rvmc start, so a net created later
+        had no record and a gateway-less guest could not resolve vmctl.local."""
+        pn = self.libvirt_nets.ensure(pid)
+        if self.webstore.enabled:
+            self.webstore._ensure_dns_on(self.config.libvirt_uri, pn.name, pn.gateway)
+        return pn.name
+
+    def _ppc_bridge(self, pid: str) -> str:
+        """Host bridge a ppc/mac99 raw tap joins: the project's isolated bridge (rvmc-p<idx>0,
+        same net its x86 guests use) under per-project nets, else the shared mac9 bridge.
+        vmctl_core makes the tap a bridge-isolated port, so ppc clones in the SAME project
+        don't see each other either (Bonjour computer-name conflict modal)."""
         if getattr(self.config, "per_project_net", False):
-            network = self.libvirt_nets.ensure(project_id).name
-        overlay, xml = clone_base(
+            return self.libvirt_nets.ensure(pid).bridge
+        return str(getattr(self.config, "mac9_net_bridge", "virbr0"))
+
+    def _replumb_ppc_tap(self, inst, be) -> None:
+        """Before a power start: (re)create a STOPPED ppc domain's host tap on its project
+        bridge, isolated. Idempotent no-op when already right; moves a pre-isolation tap off
+        virbr0; recreates a tap lost to a host reboot. Never touches a running domain's tap."""
+        if isinstance(be, (Q800Backend, ProcessBackend)) or be.is_running():
+            return
+        try:
+            if self.catalog().get(inst.base_id).hw.arch != "ppc":
+                return
+        except Exception:
+            return
+        create_ppc_tap(ppc_tap_name(inst.domain_name), bridge=self._ppc_bridge(inst.project_id))
+
+    def _clone_libvirt(self, base, domain: str, network: str, *, ppc_bridge: str = ""):
+        return clone_base(
             base,
             catalog_dir=self.config.catalog_path.parent,
             domain_name=domain,
@@ -1436,22 +1861,23 @@ class ResearchController:
             # (only emitted when the base sets hw.audio_sink). Same socket the headless
             # audio daemon + x86 capture path share (qemu runs as this user).
             pulse_server=f"unix:{os.environ.get('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}')}/pulse/native",
+            ppc_bridge=ppc_bridge or "virbr0",
         )
-        be = self.backend(domain)
-        # Roll back on a failed define/start: nothing is registered yet, so a defined
-        # domain or the on-disk overlay/xml would otherwise be orphaned (invisible to
-        # delete_project's registry-driven reaping).
-        try:
-            be.define(str(xml))
-            be.start()
-        except Exception:
-            with contextlib.suppress(Exception):
-                be.undefine()
-            with contextlib.suppress(FileNotFoundError):
-                Path(overlay).unlink()
-            with contextlib.suppress(FileNotFoundError):
-                Path(xml).unlink()
-            raise
+
+    def _fresh_iid(self) -> str:
+        """A 6-hex instance id no project holds yet. The id space is 16.7M, so a repeat is
+        rare but real (~0.1% at 200 instances) and the registry would silently overwrite the
+        older record, orphaning its running domain: draw again once, then fail loudly."""
+        for _ in range(2):
+            iid = uuid.uuid4().hex[:6]
+            if not self._iid_in_use(iid):
+                return iid
+        raise RuntimeError(f"instance id {iid!r} already in use after a retry")
+
+    def _iid_in_use(self, iid: str) -> bool:
+        return any(iid in p.instances for p in self.registry.projects.values())
+
+    def _register_started(self, project_id, base_id, iid, domain, overlay, xml, be) -> VMInstance:
         inst = VMInstance(
             id=iid,
             project_id=project_id,
@@ -1467,76 +1893,131 @@ class ResearchController:
         # registry-driven reaping can never see. (A hard crash in THIS window still needs boot-time
         # reconciliation; this closes the exception path, which is the reachable one.)
         try:
+            if self._iid_in_use(iid):  # a concurrent start drew the same id meanwhile
+                raise RuntimeError(f"instance id {iid!r} already in use")
             self.registry.add_instance(inst)
+            if isinstance(be, ProcessBackend):
+                self._after_start(inst, be)
         except Exception:
+            if isinstance(be, ProcessBackend):
+                with contextlib.suppress(Exception):
+                    if self.registry.get_instance(iid).domain_name == domain:
+                        self.registry.remove_instance(iid)
+                with contextlib.suppress(Exception):
+                    self.vnc.clear_token(iid)
             with contextlib.suppress(Exception):
                 be.stop()
             with contextlib.suppress(Exception):
-                be.undefine()
+                self._undefine_backend(be)
             with contextlib.suppress(FileNotFoundError):
                 Path(overlay).unlink()
             with contextlib.suppress(FileNotFoundError):
                 Path(xml).unlink()
+            self._unlink_aux_overlays(domain)
+            self._unlink_agent_socks(domain, be)
             raise
-        self._set_token(inst, be)
-        # If this project runs the wbc proxy with auto_proxy on, point the new guest's
-        # browser at it. Best-effort: the guest agent usually isn't up at first boot, so
-        # this typically no-ops here and the proxy is applied on the first reachable
-        # apply (REST/UI auto-apply, or a later power start). Never blocks start.
-        self._wbc_autoconfig_instance(inst.id)
-        # Arm the P3 failover poller on the INITIAL boot too (config-gated, no-op off / for
-        # legacy-TCP / mac9). Without this a fresh clone had no failover until a later explicit
-        # power start re-armed it.
-        with contextlib.suppress(Exception):
-            self._start_health_poller(inst)
+        # token + wbc auto-config once the agent answers (background), on the INITIAL boot too.
+        if not isinstance(be, ProcessBackend):
+            self._after_start(inst, be)
         return inst
 
     def _forget_agent_handshake(self, inst) -> None:
-        """Drop the cached wire handshake for this instance. A power cycle may bring a
-        rebaked/updated agent (e.g. a golden refreshed to a new version), so the next probe
-        must re-negotiate instead of reporting the pre-restart version."""
-        from .guest_bridge import forget_handshake
+        """Close pooled streams so the next boot negotiates a fresh hello."""
+        with self._agent_clients_lock:
+            for key in list(self._agent_clients):
+                if key[0] == inst.id:
+                    self._agent_clients.pop(key).transport.close()
+            self._agent_hellos.pop(inst.id, None)
+        self._guest_ip_cache.pop(inst.domain_name, None)
 
-        with contextlib.suppress(Exception):
-            forget_handshake(str(self.agent_sock_path(inst.domain_name)))
-        with contextlib.suppress(Exception):
-            forget_handshake(self._agent_endpoint(inst))
+    def _graceful_stop(self, inst, be) -> dict:
+        """Stop the guest the way its OS wants (agent command, else ACPI), wait bounded, then hard
+        power-off as fallback. Returns {path, seconds} for the audit."""
+        t0 = time.monotonic()
+        extra: dict = {}
 
-    def power_action(self, instance_id: str, action: str) -> None:
+        def done(path: str) -> dict:
+            return {"path": path, "seconds": round(time.monotonic() - t0, 1), **extra}
+
+        if not be.is_running():
+            return done("already_off")
+        if isinstance(be, ProcessBackend):
+            be.stop()
+            return done("process")
+        halts = self._base_os(inst).startswith("windows-98")
+        budget = 20.0 if halts else float(getattr(self.config, "graceful_stop_timeout", 90.0))
+        path = "acpi"
+        try:
+            self.guest_call(inst.id, "shutdown", _timeout=self._probe_budget(inst))
+            path = "agent"
+        except (AgentError, OSError, RuntimeError, ValueError) as e:
+            extra["agent_error"] = str(e)[:200]
+        if path == "acpi":
+            be.shutdown()
+        while time.monotonic() - t0 < budget:
+            if not be.is_running():
+                return done(path)
+            time.sleep(1)
+        be.stop()
+        return done(
+            f"{path}_halt_poweroff"
+            if halts and path.startswith("agent")
+            else f"{path}_timeout_poweroff"
+        )
+
+    def _stop(self, inst, be, *, force: bool, by: str) -> dict:
+        """power stop / restart / CLI stop: graceful unless force (the old instant destroy)."""
+        if force:
+            t0 = time.monotonic()
+            be.stop()
+            res = {"path": "force", "seconds": round(time.monotonic() - t0, 1)}
+        else:
+            res = self._graceful_stop(inst, be)
+        self._forget_agent_handshake(inst)
+        self.agent_health.forget(inst.id)
+        self.work_health.forget(inst.id)
+        self._audit(by, "power_stop", inst.id, **res)
+        return res
+
+    def power_action(
+        self, instance_id: str, action: str, *, force: bool = False, by: str = "system"
+    ) -> dict | None:
+        """Returns the stop result {path, seconds} for stop/restart, else None."""
         if action not in POWER_ACTIONS:
             raise ValueError(f"unknown power action {action!r}")
         inst, be = self._be(instance_id)
         self._forget_agent_handshake(inst)  # a power cycle may swap the agent version
+        self.work_health.forget(inst.id)
+        self._guest_ip_cache.pop(inst.domain_name, None)  # a power cycle may bring a new lease
+        res = None
         if action == "start":
+            self._audio_prestart(inst, be)
+            self._replumb_ppc_tap(inst, be)
             be.start()
-            self._set_token(inst, be)
-            self._wbc_autoconfig_instance(inst.id)  # best-effort; see start_instance
-            with contextlib.suppress(Exception):
-                self._start_health_poller(inst)  # P3 failover poller (config-gated, no-op off)
+            self._after_start(inst, be)
         elif action == "stop":
-            be.stop()
+            res = self._stop(inst, be, force=force, by=by)
+            self._stop_media(inst.id)  # periodic screenshots + recorder die with the VM
             self.vnc.clear_token(inst.id)
-            self._stop_health_poller(inst.id)  # P3 failover poller (no-op if none)
-            self._stop_tcp_helper(inst.domain_name)  # legacy-TCP proxy (no-op otherwise)
-            self.poll_queue.purge(inst.domain_name)  # drop abandoned poll-rung commands
-            with contextlib.suppress(Exception):
-                self.transparent.clear(inst.id)  # drop the raw-socket :80 DNAT (no-op otherwise)
+            self._wbc_autoconfig_tokens.pop(inst.id, None)  # ends pending wbc auto-config
         elif action == "shutdown":
-            be.shutdown()
-            self._stop_health_poller(inst.id)  # P3 failover poller (no-op if none)
-            self.poll_queue.purge(inst.domain_name)  # drop abandoned poll-rung commands
+            try:
+                self.guest_call(inst.id, "shutdown", _timeout=self._probe_budget(inst))
+            except (AgentError, OSError, RuntimeError, ValueError):
+                be.shutdown()
+            self._wbc_autoconfig_tokens.pop(inst.id, None)  # ends pending wbc auto-config
         elif action == "restart":
-            # force restart = power-cycle (stop + start); reliable even when the
-            # guest ignores ACPI. (graceful reboot would no-op on many guests.)
-            be.stop()
-            self._stop_tcp_helper(inst.domain_name)  # drop stale proxy; rebuilt on new lease
-            self.poll_queue.purge(inst.domain_name)  # drop abandoned poll-rung commands
-            with contextlib.suppress(Exception):
-                self.transparent.clear(inst.id)  # stale :80 DNAT; re-applied on next proxy-apply
+            # graceful stop + cold start (a warm reboot hangs 98 / Mac OS 9 under QEMU and
+            # no-ops on guests that ignore ACPI); force = the old instant power-cycle.
+            res = self._stop(inst, be, force=force, by=by)
+            self._wbc_autoconfig_tokens.pop(inst.id, None)  # ends pending wbc auto-config
+            self._audio_prestart(inst, be)
+            self._replumb_ppc_tap(inst, be)
             be.start()
-            self._set_token(inst, be)
+            self._after_start(inst, be)  # same post-start path as power start (wbc auto-config)
         elif action == "reset":
             be.reset()
+        return res
 
     def send_key(self, instance_id: str, keys: list[str]) -> None:
         _, be = self._be(instance_id)
@@ -1546,280 +2027,164 @@ class ResearchController:
     def _agent_tcp_port(self) -> int:
         return int(getattr(self.config, "agent_tcp_port", 9009))
 
-    def _agent_tcp_token(self) -> str:
-        return getattr(self.config, "agent_tcp_token", "") or ""
+    GUEST_IP_TTL = 30.0
 
-    def _is_legacy_tcp(self, inst) -> bool:
-        """A base opts into the LEGACY-TCP agent tier by declaring an in-guest agent
-        (``agent: true``) with NO virtio-serial transport (``hw.agent_channel: false``
-        AND ``hw.virtio_serial: false``) — win2000/win98/irix. The agent then listens
-        TCP-only (:9009) and the controller reaches it through a per-instance tcp_helper
-        instead of a libvirt-bound vioser socket. (mac9 never reaches here — guest_call
-        routes it to the HTTP path first.)"""
-        try:
-            base = self.catalog().get(inst.base_id)
-        except Exception:
-            return False
-        return bool(base.agent) and not base.hw.agent_channel and not base.hw.virtio_serial
-
-    def _tcp_helper_lock(self, domain_name: str) -> threading.Lock:
-        """Return the per-domain mutex for tcp_helper get-or-create/stop, creating it
-        on first use under a short guard lock (so the lock dict itself is race-free)."""
-        with self._tcp_helper_locks_guard:
-            lk = self._tcp_helper_locks.get(domain_name)
-            if lk is None:
-                lk = threading.Lock()
-                self._tcp_helper_locks[domain_name] = lk
-            return lk
-
-    def _fallback_sock_path(self, domain_name: str) -> Path:
-        """Distinct socket path for the P3 TCP-failover proxy of a VIOSER (agent_channel)
-        guest. It must NOT be ``agent_sock_path`` — libvirt bound the LIVE vioser lane on
-        that path, and TcpHelper unlink()s+binds over its socket, which would delete the
-        real vioser channel and leave _primary_ok probing the shadow forwarder (a false
-        recovery that never tears the helper down). ``<domain>.fallback.sock``."""
-        return self.agent_sock_path(domain_name).with_suffix(".fallback.sock")
-
-    def _ensure_tcp_helper(self, inst, guest_ip: str, *, fallback: bool = False):
-        """Start (or reuse) the per-instance AF_UNIX->TCP proxy and return the base lane-.0
-        socket path it binds. Returns None if the helper cannot bind (caller then falls back
-        to the raw (ip, port) tuple). Serialized per-domain so concurrent first-touch calls
-        build exactly one helper.
-
-        ``fallback=True`` is the P3 failover proxy for a VIOSER guest whose vioser lane
-        wedged: it binds a DISTINCT ``<domain>.fallback.sock`` (never the live vioser path)
-        and is tracked under a separate key, so the real vioser socket stays probeable for
-        genuine-recovery detection. ``fallback=False`` is the legacy-TCP tier, where
-        agent_channel=false means libvirt never bound the socket, so binding the base path is
-        correct."""
-        from .tcp_helper import TcpHelper
-
-        key = f"{inst.domain_name}#fallback" if fallback else inst.domain_name
-        sock = (
-            self._fallback_sock_path(inst.domain_name)
-            if fallback
-            else self.agent_sock_path(inst.domain_name)
-        )
-        with self._tcp_helper_lock(key):
-            h = self._tcp_helpers.get(key)
-            if h is not None and h.alive and h.guest_host == guest_ip:
-                return h.sock_path
-            if h is not None:
-                h.stop()  # dead, or the guest IP changed (new DHCP lease) — rebuild
-            try:
-                h = TcpHelper(
-                    sock,
-                    guest_ip,
-                    guest_port=self._agent_tcp_port(),
-                    token=self._agent_tcp_token() or None,
-                ).start()
-            except OSError:
-                return None
-            self._tcp_helpers[key] = h
-            return h.sock_path
-
-    def _stop_tcp_helper(self, domain_name: str) -> None:
-        """Tear down a legacy-TCP proxy AND any P3 failover proxy on power-off/delete
-        (best-effort). Serialized per-domain against _ensure_tcp_helper so a stop can't
-        race a concurrent start."""
-        for key in (domain_name, f"{domain_name}#fallback"):
-            with self._tcp_helper_lock(key):
-                h = self._tcp_helpers.pop(key, None)
-                if h is not None:
-                    with contextlib.suppress(Exception):
-                        h.stop()
+    def _guest_ip_cached(self, domain_name: str) -> str | None:
+        """guest_ip() of a legacy-TCP domain, served from the cache for GUEST_IP_TTL seconds
+        (every miss costs a virsh spawn); a None lease is never cached."""
+        hit = self._guest_ip_cache.get(domain_name)
+        if hit is not None and time.monotonic() - hit[1] < self.GUEST_IP_TTL:
+            return hit[0]
+        ip = self.backend(domain_name).guest_ip()
+        if ip:
+            self._guest_ip_cache[domain_name] = (ip, time.monotonic())
+        return ip
 
     def _agent_endpoint(self, inst):
-        """Resolve the transport guest_call dials for this instance:
-        * LEGACY-TCP base -> the per-instance tcp_helper's unix socket, so guest_call
-          keeps its vioser lane routing / per-lane locking / .0 fallback. Goes through
-          _ensure_tcp_helper every time so a new DHCP lease rebuilds the proxy (the
-          helper OWNS this socket file, so we must not short-circuit on its existence);
-        * else vioser unix socket if libvirt bound it (agent_channel guests) — unchanged;
-        * else the raw TCP (guest_ip, port) tuple — the pristine-XP path (rtl8139, no
-          virtio) before drivers, and the clean fallback if the helper can't start."""
-        if self._is_legacy_tcp(inst):
-            ip = self.backend(inst.domain_name).guest_ip()
-            if not ip:
-                raise RuntimeError("agent unreachable: legacy-TCP guest IP unknown (not booted?)")
-            helper_sock = self._ensure_tcp_helper(inst, ip)
-            if helper_sock is not None:
-                return str(helper_sock)
-            return (ip, self._agent_tcp_port())  # clean fallback if the helper can't bind
-        # P3 failover: if a selector has flipped this (vioser) instance to the fallback
-        # transport — a wedged vioser lane on a still-alive guest — dial the agent over the
-        # isolated control NIC's TCP :9009 via the tcp_helper. GUARDED: no selector / PRIMARY
-        # / no control lease => the vioser primary below, i.e. the exact current behavior (a
-        # no-op on any golden without a control NIC).
-        from .transport_selector import Transport as _T
-
-        _sel = self._transport_selectors.get(inst.id)
-        if _sel is not None and _sel.active is _T.FALLBACK:
-            control_ip = self.backend(inst.domain_name).control_ip()
-            if control_ip:
-                fb = self._ensure_tcp_helper(inst, control_ip, fallback=True)
-                if fb is not None:
-                    return str(fb)
-            # control NIC not up yet — fall through to the vioser primary (best-effort)
-        sock = self.agent_sock_path(inst.domain_name)
-        if sock.exists():
-            return str(sock)
-        ip = self.backend(inst.domain_name).guest_ip()
+        """Use backend sockets, libvirt vioser, or the guest's TCP listener."""
+        if self._is_process(inst):
+            raise CapabilityUnsupported("process instances have no guest agent")
+        be = self.backend(inst.domain_name)
+        if isinstance(be, Q800Backend):
+            endpoint = be.agent_endpoint()
+            if endpoint is None:
+                raise RuntimeError("agent unreachable: backend has no endpoint")
+            host, port = endpoint
+            return str(port) if host == "unix_socket" else (host, self._agent_tcp_port())
+        if hasattr(be, "agent_sock_path"):
+            return str(be.agent_sock_path)
+        if _uses_vioser(self, inst):
+            return str(self.agent_sock_path(inst.domain_name))
+        ip = self._guest_ip_cached(inst.domain_name)
         if not ip:
-            raise RuntimeError("agent unreachable: no vioser channel + guest IP unknown")
+            raise RuntimeError("agent unreachable: no vioser channel or guest IP")
         return (ip, self._agent_tcp_port())
 
-    # --- P3 transport failover: per-instance health poller + operator override ---
-    def _start_health_poller(self, inst) -> None:
-        """Start a per-instance vioser-primary health poller (config-gated, idempotent).
-        Flips the instance's selector to the control-NIC TCP fallback when the vioser
-        primary wedges while qemu-ga proves the guest alive. No-op unless
-        health_poll_enable is set (so the box doesn't probe every VM until goldens carry
-        a control NIC), and skipped for legacy-TCP / mac9 (no vioser primary to leave)."""
-        if not getattr(self.config, "health_poll_enable", False):
-            return
-        if inst.id in self._health_pollers or self._is_legacy_tcp(inst) or self._is_mac9(inst):
-            return
-        from .transport_selector import HealthPoller, TransportSelector
+    def _transport_name(self, inst) -> str:
+        if self._is_process(inst):
+            return "none"
+        if self._is_q800(inst):
+            return "q800"
+        if isinstance(self.backend(inst.domain_name), (BasiliskIIBackend, SheepShaverBackend)):
+            return "serial"
+        return "vioser" if _uses_vioser(self, inst) else "tcp"
 
-        sel = TransportSelector()
-        self._transport_selectors[inst.id] = sel
+    # Deadline for a hello probe / the agent-side shutdown command: (os-label prefix,
+    # seconds). First prefix match wins; the emulated PPC/68k tiers answer slowly.
+    _PROBE_BUDGETS: ClassVar[tuple[tuple[str, float], ...]] = (
+        ("mac", 30.0),
+        ("system-", 30.0),
+    )
 
-        def _primary_ok() -> bool:
-            # Probe the VIOSER primary DIRECTLY (not via _agent_endpoint, which consults
-            # the selector). Short deadline; any failure counts as not-ok.
-            from .guest_bridge import GuestAgentError
-            from .guest_bridge import guest_call as _gc
+    def _probe_budget(self, inst) -> float:
+        os_ = self._base_os(inst)
+        return next((t for pre, t in self._PROBE_BUDGETS if os_.startswith(pre)), 10.0)
 
-            sock = self.agent_sock_path(inst.domain_name)
-            if not sock.exists():
-                return False
-            try:
-                _gc(str(sock), "system_info", rpc_timeout=4)
-                return True
-            except (GuestAgentError, OSError, RuntimeError):
-                return False
+    # Heartbeat ping deadline and the round trip above which a live agent counts as "slow":
+    # (os-label prefix, timeout s, slow ms). First prefix match wins, else _PING_DEFAULT. The
+    # emulated PPC/68k tiers answer a ping in seconds while the work hogs the guest CPU (Tiger
+    # 2026-11-01: 4.8-17 s at nice 0), so 4 s marked live agents as unreachable.
+    _PING_BUDGETS: ClassVar[tuple[tuple[str, float, float], ...]] = (
+        ("mac", 15.0, 3000.0),
+        ("system-", 15.0, 3000.0),
+    )
+    _PING_DEFAULT: ClassVar[tuple[float, float]] = (4.0, 1000.0)
+    # guest_status's own fresh ping stays short, so GET /guest never waits a slow tier's deadline
+    _STATUS_PING_TIMEOUT: ClassVar[float] = 4.0
 
-        def _guest_alive() -> bool:
-            # INDEPENDENT liveness (does NOT ride virtio-serial, unlike qemu-ga guest_ping,
-            # which the vioser wedge we're detecting would also wedge): the LivenessOracle
-            # combines qemu run-state + framebuffer-delta, and — when the guest has a control
-            # NIC (post-rebake) — a direct probe of the control-NIC TCP agent (strongest signal).
-            from .liveness_oracle import LivenessOracle
-
-            try:
-                oracle = LivenessOracle.for_controller(
-                    self, inst, control_probe=self._control_nic_probe(inst)
-                )
-                return oracle.is_alive()
-            except Exception:
-                return False
-
-        poller = HealthPoller(
-            sel,
-            primary_probe=_primary_ok,
-            guest_alive_probe=_guest_alive,
-            interval=float(getattr(self.config, "health_poll_interval", 5.0)),
-            on_change=lambda t: self._on_transport_flip(inst, t),
+    def _ping_budget(self, inst) -> tuple[float, float]:
+        """``(ping timeout s, slow threshold ms)`` for the instance's guest OS."""
+        os_ = self._base_os(inst)
+        return next(
+            ((t, slow) for pre, t, slow in self._PING_BUDGETS if os_.startswith(pre)),
+            self._PING_DEFAULT,
         )
-        self._health_pollers[inst.id] = poller
-        poller.start()
 
-    def _control_nic_probe(self, inst):
-        """A ``() -> bool`` probing the FALLBACK TCP transport (``control_ip():9009``) DIRECTLY —
-        the strongest INDEPENDENT liveness signal for the failover oracle. It is independent of
-        the wedged vioser lane because the agent serves TCP on a separate thread (and, on a
-        virtio-serial DRIVER wedge, a separate NIC driver): if it answers, the guest is alive AND
-        the fallback works, so a vioser wedge should flip to it.
+    def _agent_state(self, inst, hb: dict | None) -> str:
+        """``ok`` / ``slow`` / ``unreachable`` from a heartbeat record. Unreachable: never
+        answered, or ``agent_unreachable_misses`` misses in a row. Slow: answering, but with
+        1..N-1 misses since the last answer or a round trip above the per-OS threshold."""
+        if not hb or hb["last_ok"] is None:
+            return "unreachable"
+        if hb["misses"] >= max(1, int(getattr(self.config, "agent_unreachable_misses", 3))):
+            return "unreachable"
+        if hb["misses"] or (hb["rtt_ms"] or 0.0) > self._ping_budget(inst)[1]:
+            return "slow"
+        return "ok"
 
-        ``control_ip()`` is the control-NIC lease when a guest has one, else the SOLE (artwork)
-        lease — so this works SINGLE-NIC too, which is the norm now the control NIC is dropped.
-        Without it the oracle sees only run-state + framebuffer, which is UNCERTAIN for an idle
-        guest, so the selector would refuse to fail over even though the TCP fallback is up."""
-        be = self.backend(inst.domain_name)
+    def _agent_ping(self, inst, *, timeout: float | None = None) -> float:
+        t0 = time.monotonic()
+        self.guest_call(inst.id, "ping", _timeout=timeout or self._ping_budget(inst)[0])
+        return (time.monotonic() - t0) * 1000
 
-        def _probe() -> bool:
-            from .guest_bridge import guest_call as _gc
+    def _heartbeat_pass(self) -> None:
+        """Refresh agent heartbeats and configured process probes. The pings
+        run concurrently: a silent slow-tier guest holds only its own worker for its per-OS
+        deadline, so one pass takes the longest single ping, not the sum."""
+        from concurrent.futures import ThreadPoolExecutor
 
-            ip = be.control_ip()
-            if not ip:
-                return False
-            try:
-                # NB: system_info is a real TOOL; "ping" is a top-level METHOD and would error
-                # through tools/call, making the probe falsely report the guest dead.
-                _gc(
-                    (ip, int(getattr(self.config, "agent_tcp_port", 9009))),
-                    "system_info",
-                    rpc_timeout=4,
-                )
-                return True
-            except Exception:
-                return False
-
-        return _probe
-
-    def _on_transport_flip(self, inst, transport) -> None:
-        """React to a health-poller transport flip (vioser primary <-> TCP :9009 fallback):
-        audit it and INVALIDATE the cached wire handshake (the new endpoint must re-initialize —
-        the 'force after failover' contract). The fallback dials ``control_ip():9009`` (the
-        artwork lease single-NIC), which is reachable whenever the fallback probe passed — so a
-        flip is a real recovery, not a no-op."""
-        from .guest_bridge import forget_handshake
-        from .transport_selector import Transport as _T
-
-        self._audit(
-            "auto", "agent_transport_flip", inst.project_id, transport=transport.value, iid=inst.id
+        instances = self.registry.list_instances()
+        states = (
+            (self._libvirt_states() or {})
+            if any(not self._is_process(i) for i in instances)
+            else {}
         )
-        # Genuine recovery to the vioser PRIMARY: tear the fallback proxy down so it stops
-        # forwarding to control_ip:9009 (and its socket file is removed). Leaving it running
-        # would keep a stale shadow forwarder around for the life of the instance.
-        if transport is _T.PRIMARY:
-            with self._tcp_helper_lock(f"{inst.domain_name}#fallback"):
-                h = self._tcp_helpers.pop(f"{inst.domain_name}#fallback", None)
-                if h is not None:
-                    with contextlib.suppress(Exception):
-                        h.stop()
+        running = []
+        for inst in instances:
+            if self._is_process(inst):
+                self.agent_health.forget(inst.id)
+                if self.backend(inst.domain_name).spec.probe is not None:
+                    running.append(inst)
+                continue
+            be = self.backend(inst.domain_name)
+            if isinstance(be, (Q800Backend, BasiliskIIBackend, SheepShaverBackend)):
+                up = be.is_running()
+            else:
+                up = states.get(inst.domain_name) == "running"
+            if up:
+                running.append(inst)
+            else:
+                self._forget_agent_handshake(inst)
+                self.agent_health.forget(inst.id)
+        if running:
+            with ThreadPoolExecutor(min(16, len(running)), thread_name_prefix="agent-hb") as ex:
+                list(ex.map(self._heartbeat_one, running))
+
+    def _heartbeat_one(self, inst) -> None:
+        if self._is_process(inst):
+            self.work_health.poll(inst.id, self.backend(inst.domain_name))
+            return
         with contextlib.suppress(Exception):
-            forget_handshake(str(self.agent_sock_path(inst.domain_name)))
-            forget_handshake(self._agent_endpoint(inst))
+            self._agent_ping(inst)
 
-    def _stop_health_poller(self, instance_id: str) -> None:
-        p = self._health_pollers.pop(instance_id, None)
-        if p is not None:
-            with contextlib.suppress(Exception):
-                p.stop()
-        self._transport_selectors.pop(instance_id, None)
+    def work_status(self, instance_id: str) -> dict:
+        """Latest process probe detail; reads never advance the liveness baseline."""
+        inst, be = self._be(instance_id)
+        if not self._is_process(inst) or be.spec.probe is None:
+            raise CapabilityUnsupported("this instance has no work probe")
+        return self.work_health.view(inst.id, running=be.is_running())
 
-    def agent_transport_status(self, instance_id: str) -> dict:
-        """Which transport guest_call is dialing for this instance + failover observability.
-        ``qmp_backstop`` is always True while the domain runs — the hypervisor lever
-        (screendump/sendkey/reset) works even when EVERY agent transport is dead."""
-        sel = self._transport_selectors.get(instance_id)
-        return {
-            "active": sel.active.value if sel is not None else "primary",
-            "poller": instance_id in self._health_pollers,
-            "flips": sel.flips if sel is not None else 0,
-            "qmp_backstop": True,
-        }
+    def start_heartbeat(self) -> threading.Thread | None:
+        """Background heartbeat thread (config agent_heartbeat_interval; 0 = off)."""
+        interval = float(getattr(self.config, "agent_heartbeat_interval", 10.0))
+        if interval <= 0:
+            return None
 
-    def agent_reachable(self, instance_id: str) -> bool:
-        """A quick liveness probe of the in-guest agent over the CURRENTLY-selected inbound
-        transport (no retry, no poll fallback). False => the agent is wedged/down and only the
-        QMP backstop (:meth:`qmp_backstop`) can still drive the guest."""
-        inst = self.registry.get_instance(instance_id)
-        if self._is_mac9(inst):
-            try:
-                self.mac9_guest_call(instance_id, "ping", _timeout=4)
-                return True
-            except Exception:
-                return False
-        from .guest_bridge import guest_call as _gc
+        def _run() -> None:
+            import logging
 
-        try:
-            _gc(self._agent_endpoint(inst), "ping", rpc_timeout=4)
-            return True
-        except Exception:
-            return False
+            delay = interval
+            while not self._heartbeat_stop.wait(delay):
+                started = time.monotonic()
+                try:
+                    self._heartbeat_pass()
+                except Exception:
+                    logging.getLogger(__name__).exception("agent heartbeat pass failed")
+                delay = max(0.0, interval - (time.monotonic() - started))
+
+        t = threading.Thread(target=_run, name="agent-heartbeat", daemon=True)
+        t.start()
+        return t
 
     def qmp_backstop(
         self, instance_id: str, action: str, *, keys: list[str] | None = None, confirm: bool = False
@@ -1865,305 +2230,207 @@ class ResearchController:
             return {"action": "reset", "ok": True}
         raise ValueError(f"unknown qmp_backstop action {action!r} (screendump|sendkey|reset)")
 
-    def agent_force_transport(self, instance_id: str, transport: str) -> dict:
-        """Operator override: pin the instance to 'primary' or 'fallback' (e.g. a known-bad
-        vioser lane). Creates a selector if none exists."""
-        from .transport_selector import Transport, TransportSelector
+    def _agent_client(
+        self, inst, tool: str = "hello", *, endpoint: str | tuple[str, int] | None = None
+    ) -> AgentClient:
+        from .guest_bridge import resolve_lane_endpoint
 
-        t = Transport(transport)  # ValueError on a bad value
-        sel = self._transport_selectors.get(instance_id)
-        if sel is None:
-            sel = TransportSelector()
-            self._transport_selectors[instance_id] = sel
-        sel.force(t)
-        return self.agent_transport_status(instance_id)
+        if endpoint is None:
+            endpoint = self._agent_endpoint(inst)
+            if not isinstance(endpoint, tuple):
+                endpoint = str(resolve_lane_endpoint(endpoint, tool))
+        if not isinstance(endpoint, tuple):
+            endpoint = str(Path(endpoint).resolve())
+        key = (inst.id, str(endpoint))
+        with self._agent_clients_lock:
+            client = self._agent_clients.get(key)
+            if client is None:
+                transport = (
+                    TCPTransport(*endpoint, pool_size=4)
+                    if isinstance(endpoint, tuple)
+                    else UnixTransport(endpoint, policy="per_call", pool_size=1)
+                )
+                client = AgentClient(
+                    transport,
+                    retries=max(0, int(self.config.guest_call_max_attempts) - 1),
+                    retry_delay=float(self.config.guest_call_retry_backoff),
+                )
+                self._agent_clients[key] = client
+            return client
 
-    # Generic guest ops (system_info / run_shell / python / read_file / write_file
-    # / …) name the x86 agentbox's vioser tools. The Mac OS 9 faceless agent exposes
-    # an overlapping-but-differently-named tool set over HTTP (:9610), so a mac9
-    # instance must (a) route via mac9_guest_call and (b) translate the op name to the
-    # mac9 agent's real tool. Anything without a mapping passes through unchanged so a
-    # caller can still reach a mac9-only tool (launch_app, osa_script, …) by name.
-    _MAC9_TOOL_MAP: ClassVar[dict[str, str]] = {
-        "run_shell": "exec",  # guest_run → exec
-        "exec": "exec",
-        "system_info": "system_info",
-        "ping": "ping",
-        "read_file": "read_file",
-        "write_file": "write_file",
-        "process_list": "process_list",
-        "screenshot": "screenshot",
-    }
-
-    # Tools that are idempotent READS — safe to re-issue on ANY transport failure (including a
-    # timeout, where the guest may have executed). Everything NOT listed is treated as a
-    # MUTATION: re-issued only when the guest was definitely not reached, or (if it may have run)
-    # relying on the agent's client_req_id dedup so a completed-but-lost mutation is not repeated.
-    # Conservative on purpose — misclassifying a mutation as a read would risk a double-apply.
-    _READ_TOOLS = frozenset(
-        {
-            "system_info",
-            "ping",
-            "screenshot",
-            "pixel",
-            "list_windows",
-            "list_processes",
-            "list_dir",
-            "read_file",
-            "get_settings",
-        }
-    )
-
-    def _pull_once(self, inst, tool: str, args: dict, crid: str, timeout: float) -> dict:
-        """One tool call over this instance's PULL (inbound host->guest) transport — UNIFORM
-        across every agent OS: NDJSON over vioser/TCP for x86 + the legacy-TCP tier, HTTP for
-        the Mac OS 9 faceless agent. Raises GuestTransportError on a transport failure so the
-        one guest_call control loop can fall through to the poll rung identically for all."""
-        if self._is_mac9(inst):
-            mac_tool, a = self._mac9_translate(inst, tool, args)
-            return self.mac9_guest_call(inst.id, mac_tool, _timeout=timeout, **a)
-        from .guest_bridge import guest_call as _gc
-
-        # Re-resolve the endpoint each call: it reflects any transport switch the health poller
-        # made (vioser primary -> the single-NIC TCP fallback) between attempts.
-        return _gc(
-            self._agent_endpoint(inst), tool, rpc_timeout=timeout, client_req_id=crid, **args
-        )
-
-    def guest_call(self, instance_id: str, tool: str, _timeout: float = 30.0, **args) -> dict:
-        """The ONE control structure for every agent OS: try the PULL transport (via
-        _pull_once, uniform for x86/legacy/mac9), retry safely, fall through to the OUTBOUND
-        POLL rung, then raise (the caller escalates to the QMP backstop). Mutation-safe via a
-        stable client_req_id reused across every rung so a completed-but-lost call is deduped."""
-        from .guest_bridge import GuestTransportError
-
+    def guest_call(
+        self,
+        instance_id: str,
+        tool: str,
+        args: Arguments | None = None,
+        payload: bytes | None = None,
+        *,
+        _timeout: float = 30.0,
+        **kwargs,
+    ) -> Reply:
+        """Call the VA1 catalog directly. AgentClient owns negotiation and safe retries."""
         inst = self.registry.get_instance(instance_id)
-        crid = uuid.uuid4().hex
-        is_read = tool in self._READ_TOOLS
-        attempts = max(1, int(getattr(self.config, "guest_call_max_attempts", 2)))
-        backoff = float(getattr(self.config, "guest_call_retry_backoff", 0.25))
-        last: Exception | None = None
-        for i in range(attempts):
-            try:
-                return self._pull_once(inst, tool, args, crid, _timeout)
-            except GuestTransportError as e:
-                last = e
-                # Pull-transport RETRY (same inbound channel): a READ retries on any failure; a
-                # MUTATION only when the guest was definitely NOT reached (a timeout may be
-                # executing — and retrying a still-wedged channel is pointless anyway).
-                if i + 1 < attempts and (is_read or not e.reached_guest):
-                    time.sleep(backoff)
-                    continue
-                # OUTBOUND poll rung (a DIFFERENT channel — the guest dials out, surviving a wedged
-                # inbound channel entirely). A MUTATION is re-issued here even on an ambiguous
-                # timeout for every NON-mac9 tier: all NDJSON 0.6.x forks carry the client_req_id
-                # dedup LRU, so a completed-but-lost mutation returns the CACHED result (proven live
-                # on vioser) instead of double-applying, and a pre-poll 0.3.x guest simply never
-                # answers the rung (harmless). Without this a wedged single-transport legacy-TCP
-                # guest (snowleopard/tiger/win2000/98, fronted by the tcp_helper that masks its
-                # guest-connect failure as a host-side timeout) rescued reads but never mutations.
-                # mac9 (0.5.0 HTTP, NO dedup) stays strict — poll-reissue only on a connect failure.
-                can_poll = is_read or not e.reached_guest or not self._is_mac9(inst)
-                if can_poll:
-                    polled = self._poll_rung_call(inst, tool, args, crid, _timeout)
-                    if polled is not None:
-                        return polled
-                raise
-        raise last if last is not None else RuntimeError("guest_call: no attempt made")
+        if self._is_process(inst):
+            raise CapabilityUnsupported("process instances have no guest agent")
+        arguments = dict(args or {})
+        arguments.update(kwargs)
+        timeout_value = arguments.pop("timeout", _timeout)
+        if not isinstance(timeout_value, (str, int, float)):
+            raise ValueError("timeout must be numeric")
+        timeout = float(timeout_value)
+        with self._agent_session(instance_id, tool, timeout) as (client, hello):
+            return (
+                Reply(hello.kv, "-", None)
+                if tool == "hello"
+                else client.call(
+                    tool, arguments, payload, "raw" if payload is not None else "-", timeout
+                )
+            )
 
-    def _mac9_translate(self, inst, tool: str, args: dict):
-        """Map a uniform tool call to the mac9 HTTP agent's naming (e.g. run_shell->exec) and
-        drop the x86-only `timeout` kwarg; `exec` runs MacPython *code*, so command->code. No-op
-        for non-mac9. Applied on BOTH the inbound pull path AND the outbound poll rung so a mac9
-        guest reached over EITHER channel gets a tool name it knows (a mac9 clone that polled a
-        raw `run_shell` used to answer "unknown tool"). Copies args so callers keep the originals."""
-        if not self._is_mac9(inst):
-            return tool, dict(args)
-        mac_tool = self._MAC9_TOOL_MAP.get(tool, tool)
-        a = dict(args)
-        if mac_tool == "exec":
-            a.pop("timeout", None)
-            if "command" in a and "code" not in a:
-                a["code"] = a.pop("command")
-        return mac_tool, a
+    def _agent_capture_lock(self, instance_id: str) -> threading.Lock:
+        # The guest retains only its most recent capture, across every transport.
+        with self._agent_clients_lock:
+            return self._agent_capture_locks.setdefault(instance_id, threading.Lock())
 
-    def _poll_rung_call(self, inst, tool: str, args: dict, crid: str, timeout: float):
-        """Attempt a guest tool over the OUTBOUND poll rung (guest dials out; survives a wedged
-        inbound channel). Returns the unwrapped result, or None when the rung is disabled or no
-        guest poll client answered in time. A tool-level error propagates (the tool DID run)."""
-        if not getattr(self.config, "poll_rung_fallback_enable", False):
-            return None
-        from .guest_bridge import unwrap_tool_result
-
-        # Translate to the mac9 tool naming on the poll path too (parity with _pull_once).
-        tool, args = self._mac9_translate(inst, tool, args)
-        res = self.poll_queue.call(
-            inst.domain_name, tool, dict(args), timeout=timeout, client_req_id=crid
+    @contextlib.contextmanager
+    def _agent_session(
+        self, instance_id: str, tool: str, timeout: float = 30.0
+    ) -> Iterator[tuple[AgentClient, Hello]]:
+        inst = self.registry.get_instance(instance_id)
+        t0 = time.monotonic()
+        lock = (
+            self._agent_capture_lock(instance_id)
+            if tool == "screenshot"
+            else contextlib.nullcontext()
         )
-        if res is None:
-            return None  # no guest poll client answered — fall through to raise the transport error
-        return unwrap_tool_result(res)
+        try:
+            with lock:
+                client = self._agent_client(inst, tool)
+                hello = client.hello(timeout=timeout)
+                self._agent_hellos[instance_id] = hello.kv
+                yield client, hello
+        except AgentError:
+            self.agent_health.ok(
+                instance_id,
+                (time.monotonic() - t0) * 1000,
+                self._agent_hellos.get(instance_id, {}).get("version"),
+            )
+            raise
+        except (OSError, _va1.FrameError, ProtocolError, RuntimeError):
+            self.agent_health.miss(instance_id)
+            self._guest_ip_cache.pop(inst.domain_name, None)
+            raise
+        self.agent_health.ok(instance_id, (time.monotonic() - t0) * 1000, hello.kv["version"])
+
+    def guest_conformance(self, instance_id: str, scratch: str | None = None):
+        """Run VA1 checks, using a distinct port or TCP for cross-stream checks."""
+        from vmctl_core.agentwire.conformance import run
+
+        from .guest_bridge import resolve_lane_endpoint
+
+        inst = self.require_cap(instance_id, Capability.AGENT)
+        client = self._agent_client(inst)
+        second = None
+        if isinstance(client.transport, UnixTransport) and isinstance(
+            self.backend(inst.domain_name), LibvirtBackend
+        ):
+            primary = Path(client.transport.path).resolve()
+            lane = resolve_lane_endpoint(self.agent_sock_path(inst.domain_name), "screenshot")
+            if lane.resolve() != primary:
+                second = self._agent_client(inst, endpoint=str(lane))
+            else:
+                ip = self._guest_ip_cached(inst.domain_name)
+                if ip:
+                    second = self._agent_client(inst, endpoint=(ip, self._agent_tcp_port()))
+        # Conformance takes screenshots too; it must not replace an in-flight capture.
+        with self._agent_capture_lock(instance_id):
+            return run(client, scratch, second=second)
 
     def resolve_domain_by_ip(self, ip: str) -> str | None:
-        """Map a polling guest's SOURCE IP to its libvirt domain — the identity for the fixed,
-        domain-less source-IP poll routes. Each guest has a distinct IP on its isolated project
-        net, so a guest can only present its OWN IP (no per-clone token needed; the isolation is
-        the boundary). Briefly cached (one guest_ip() virsh call per instance is too slow/poll)."""
-        if not ip:
-            return None
-        now = time.monotonic()
-        # Fast path + staleness check under the lock only.
-        with self._poll_ipmap_lock:
-            fresh = now - self._poll_ipmap_at < 2.0
-            if fresh:
-                return self._poll_ipmap.get(ip)
-        # Rebuild the map OUTSIDE the lock — the N sequential virsh guest_ip() calls must
-        # not serialize every concurrent poll behind the lock. Take the lock only to swap
-        # the finished table in (last writer wins; the extra rebuild under contention is
-        # cheap next to holding the lock across N virsh calls).
-        table: dict[str, str] = {}
-        for inst in self.registry.list_instances():
-            try:
-                gip = self.backend(inst.domain_name).guest_ip()
-            except Exception:
-                gip = None
-            if gip:
-                table[str(gip)] = inst.domain_name
-        with self._poll_ipmap_lock:
-            self._poll_ipmap = table
-            self._poll_ipmap_at = time.monotonic()
-            return self._poll_ipmap.get(ip)
+        """Map a guest's SOURCE IP to its libvirt domain (the transparent intercept's identity).
+        Each guest has a distinct IP on its isolated project net, so a guest can only present its
+        OWN IP (the isolation is the boundary). Briefly cached (one guest_ip() virsh call per
+        instance is too slow per request): the same ip -> instance table the guest web store
+        resolves projects from."""
+        return self._ip_resolver.domain_for(ip) if ip else None
 
-    def ensure_poll_input_accept(self) -> dict:
-        """Open the controller API port to the guest bridges so a guest can reach the OUTBOUND
-        poll rung at its gateway (10.177.<idx>.1:api_port). Interface-scoped (-i rvmc-p+) so it
-        isn't exposed on the tailnet/LAN; every non-poll route still requires the proxy-secret
-        auth a guest lacks. Gated by poll_rung_fallback_enable; idempotent; best-effort."""
-        if not getattr(self.config, "poll_rung_fallback_enable", False):
-            return {"ok": True, "skipped": "poll rung disabled"}
-        import subprocess
-
-        from .webstore import _sudo_prefix
-
-        port = str(int(getattr(self.config, "api_port", 8000)))
-        prefix = _sudo_prefix(self.config)
-        # The isolated per-project bridges (rvmc-p+) carry the vioser + legacy-TCP tiers; the mac9
-        # tier sits on the shared libvirt NAT bridge (virbr0, per-instance tap), so :8000 must be
-        # opened there too or mac9's poll packets die under the INPUT DROP policy. Both stay
-        # source-IP-identified, and the poll routes are the ONLY ones reachable without the
-        # proxy-secret a guest lacks.
-        ifaces = ["rvmc-p+", str(getattr(self.config, "mac9_net_bridge", "virbr0"))]
-        results: dict[str, str] = {}
-        try:
-            for iface in ifaces:
-                rule = [
-                    "INPUT", "-p", "tcp", "-i", iface, "--dport", port,
-                    "-m", "comment", "--comment", "rvmc-agent-poll", "-j", "ACCEPT",
-                ]  # fmt: skip
-                chk = subprocess.run(
-                    [*prefix, "iptables", "-C", *rule], capture_output=True, text=True, timeout=10
-                )
-                if chk.returncode == 0:
-                    results[iface] = "exists"
-                    continue
-                add = subprocess.run(
-                    [*prefix, "iptables", "-I", *rule], capture_output=True, text=True, timeout=10
-                )
-                results[iface] = (
-                    "added"
-                    if add.returncode == 0
-                    else "error: " + (add.stderr or "").strip()[-120:]
-                )
-            return {
-                "ok": all(not v.startswith("error") for v in results.values()),
-                "ifaces": results,
-            }
-        except Exception as e:
-            return {"ok": False, "error": str(e)}
-
-    # --- Mac OS 9 in-guest agent (research/64) ---------------------------
-    # The classic Mac OS 9 agent is a faceless MacPython app speaking PLAIN HTTP
-    # JSON-RPC over the libvirt NAT (http://<guest_ip>:9610/rpc), NOT vioser and NOT
-    # the MCP framing the x86 path uses. It therefore has its OWN call path; the x86
-    # guest_call above is left byte-for-byte unchanged. Keyed off the guest-OS label
-    # so only a mac9 instance ever reaches here.
     def _is_mac9(self, inst) -> bool:
-        # ONLY the classic Mac OS (9 and earlier) HTTP-agent (:9610) bases. NOT bare
-        # "mac-os" — that also matched "mac-os-x-tiger", wrongly routing the Tiger golden
-        # (NDJSON-TCP :9009, legacy-TCP tier) to the mac9 HTTP helper. OS X speaks the
-        # mainline agent contract, so it must fall through to _is_legacy_tcp.
         return self._base_os(inst).startswith(("mac-os-9", "macos9", "system-7", "system-8"))
 
-    def mac9_guest_call(self, instance_id: str, tool: str, _timeout: float = 20.0, **args) -> dict:
-        """Call a tool on the Mac OS 9 faceless agent over HTTP (:9610), falling back
-        to the ctl failsafe (:9611) for read_file. Resolves the instance IP via the
-        backend's guest_ip() (dnsmasq lease parse, research/64)."""
-        from .guest_bridge import MAC9_CTL_PORT, GuestAgentError
-        from .guest_bridge import mac9_guest_call as _mc
-
+    def guest_status(self, instance_id: str, *, probe: bool = False) -> dict:
+        """Report heartbeat and hello metadata; probe requests a live ping."""
         inst = self.registry.get_instance(instance_id)
-        ip = self.backend(inst.domain_name).guest_ip()
-        if not ip:
-            raise RuntimeError("mac9 agent unreachable: guest IP unknown (no DHCP lease yet?)")
-        try:
-            return _mc(ip, tool, rpc_timeout=_timeout, **args)
-        except GuestAgentError:
-            # ctl failsafe handles read_file/exec; try it before giving up.
-            if tool in ("read_file", "exec"):
-                return _mc(ip, tool, port=MAC9_CTL_PORT, rpc_timeout=_timeout, **args)
-            raise
-
-    def _mac9_context(self, inst):
-        """A GuestContext for a mac9 instance whose guest_call routes over HTTP. Lets
-        the vmctl-core MacOS9Module run its read_logs() as a pure strategy object."""
-        return _Mac9GuestContext(self, inst)
-
-    def guest_status(self, instance_id: str) -> dict:
-        # Routes to the control lane (system_info → LANE_CONTROL) via guest_call, so a
-        # status poll stays responsive even while the drive/bulk lanes are saturated.
-        from .guest_bridge import GuestAgentError
-        from .guest_bridge import guest_call as _gc
-
-        inst = self.registry.get_instance(instance_id)
-        # Mac OS 9: poll system_info over the HTTP agent (:9610) via the central
-        # guest_call dispatch, which translates+routes for mac9. The x86 vioser
-        # fast-path below is unchanged.
-        if self._is_mac9(inst):
+        be = self.backend(inst.domain_name)
+        vm = be.state()
+        if isinstance(be, ProcessBackend):
+            return {
+                "available": False,
+                "reachable": False,
+                "state": "unavailable",
+                "transport": "none",
+                "vm": vm,
+                "link": {"kind": "none"},
+                "heartbeat": None,
+                "detail": "process instances have no guest agent",
+            }
+        hb = self.agent_health.view(instance_id)
+        if hb is not None:
+            hb["fresh"] = False
+        state = self._agent_state(inst, hb)
+        out: dict[str, Any] = {
+            "reachable": state != "unreachable",
+            "state": state,
+            "transport": self._transport_name(inst),
+            "vm": vm,
+            "link": self._agent_link(inst, be),
+            "heartbeat": hb,
+        }
+        out["wire"] = self._agent_hellos.get(instance_id)
+        if probe:
+            t0 = time.monotonic()
             try:
-                r = self.guest_call(instance_id, "system_info", _timeout=4)
-                return {"reachable": True, "info": r.get("result")}
-            except (GuestAgentError, RuntimeError) as e:
-                return {"reachable": False, "detail": str(e)}
-        try:
-            ep = self._agent_endpoint(inst)
-            r = _gc(ep, "system_info", rpc_timeout=4)
-            out = {"reachable": True, "info": r.get("result")}
-            # Best-effort wire handshake (cached per endpoint): agent version + protocol
-            # + compat verdict. A legacy (pre-handshake) agent reports compat="legacy";
-            # a protocol below the host floor surfaces as compat="incompatible".
-            try:
-                from .guest_bridge import GuestProtocolError as _GPE
-                from .guest_bridge import guest_handshake as _hs
+                self.guest_call(instance_id, "ping", _timeout=self._probe_budget(inst))
+                out["info"] = self._agent_hellos[instance_id]
+                out["latency_ms"] = round((time.monotonic() - t0) * 1000, 1)
+                out["reachable"] = True
+                fresh = self.agent_health.view(instance_id)
+                if fresh is not None:
+                    fresh["fresh"] = True
+                out["heartbeat"] = fresh
+                out["wire"] = self._agent_hellos[instance_id]
+                out["state"] = self._agent_state(inst, fresh)
+            except (AgentError, OSError, RuntimeError, ValueError) as e:
+                out["reachable"] = False
+                out["state"] = "unreachable"
+                out["detail"] = str(e)
+        return out
 
-                out["wire"] = _hs(ep, rpc_timeout=4)
-            except _GPE as e:
-                out["wire"] = {"compat": "incompatible", "message": str(e)}
-            except Exception:
-                pass
-            return out
-        except (GuestAgentError, RuntimeError) as e:
-            return {"reachable": False, "detail": str(e)}
+    def _agent_link(self, inst, be) -> dict:
+        """The host end of the agent transport: the vioser channel state libvirt reports
+        (connected/disconnected/absent), or a direct TCP/backend socket."""
+        transport = self._transport_name(inst)
+        if transport == "tcp":
+            return {"kind": "tcp"}
+        if transport != "vioser":
+            return {"kind": transport}
+        channel = "absent"
+        with contextlib.suppress(Exception):
+            root = ET.fromstring(be.dumpxml())
+            for t in root.findall("./devices/channel/target"):
+                if t.get("name") == "de.zkm.rvmc.agent.0":
+                    channel = t.get("state") or "unknown"
+        return {"kind": "vioser", "channel": channel}
 
     def guest_screenshot(self, instance_id: str) -> tuple[bytes, str]:
-        # screenshot-via-agent needs the in-guest agent. Mac OS 9 HAS an agent but
-        # speaks the HTTP/paged-BMP protocol (not vioser PNG), so route it through
-        # the mac9 screenshot path and return a real PNG; x86 keeps the vioser path.
-        inst = self.require_cap(instance_id, Capability.AGENT)
-        if self._is_mac9(inst):
-            return self._mac9_screenshot_png(instance_id), "image/png"
-        from .guest_bridge import guest_screenshot_png_bytes
+        self.require_cap(instance_id, Capability.AGENT)
+        with self._agent_session(instance_id, "screenshot") as (client, _):
+            fmt, _, _, data = client.screenshot(format="png")
+        fmt = fmt.lower()
+        if fmt == "bmp":
+            from .guest_bridge import bmp_to_png
 
-        return guest_screenshot_png_bytes(self._agent_endpoint(inst))
+            return bmp_to_png(data), "image/png"
+        return data, "image/" + ("jpeg" if fmt == "jpg" else fmt)
 
     # --- display resolution (set/list) -----------------------------------
     # The golden base's baked agent predates the list_resolutions/set_resolution
@@ -2211,8 +2478,13 @@ print(json.dumps({"ok":ret==0,"ret":int(ret),"width":%d,"height":%d}))
 
     def _guest_python_json(self, instance_id: str, code: str, _timeout: float = 30.0) -> dict:
         r = self.guest_call(
-            instance_id, "python", _timeout=_timeout, code=code, timeout=int(_timeout)
-        ).get("result", {})
+            instance_id,
+            "run_script",
+            lang="python",
+            _timeout=_timeout,
+            code=code,
+            timeout=int(_timeout),
+        ).kv
         import json as _j
 
         out = (r.get("stdout") or "").strip()
@@ -2259,17 +2531,29 @@ print(json.dumps({"ok":ret==0,"ret":int(ret),"width":%d,"height":%d}))
         with (Path(self.config.state_dir) / "audit.log").open("a") as f:
             f.write(_j.dumps(rec) + "\n")
 
+    def _require_libvirt_xml(self, instance_id: str) -> None:
+        if self._is_process(self.registry.get_instance(instance_id)):
+            raise CapabilityUnsupported("process instances have no domain XML; use process.json")
+        if self._is_q800(self.registry.get_instance(instance_id)):
+            raise CapabilityUnsupported(
+                "q800 runs as a QEMU process (libvirt refuses m68k domains): there is no "
+                "domain XML. Memory is editable via the hardware/settings API."
+            )
+
     def get_xml(self, instance_id: str) -> str:
+        self._require_libvirt_xml(instance_id)
         _, be = self._be(instance_id)
         return be.dumpxml()
 
     def set_xml(self, instance_id: str, xml: str, by: str = "?") -> None:
+        self._require_libvirt_xml(instance_id)
         inst, be = self._be(instance_id)
         self._xml_backup(inst.domain_name).write_text(be.dumpxml())  # last-known-good
         be.define_xml(xml)
         self._audit(by, "set_xml", instance_id)
 
     def revert_xml(self, instance_id: str, by: str = "?") -> None:
+        self._require_libvirt_xml(instance_id)
         inst, be = self._be(instance_id)
         bak = self._xml_backup(inst.domain_name)
         if not bak.exists():
@@ -2473,16 +2757,29 @@ print(json.dumps({"ok":ret==0,"ret":int(ret),"width":%d,"height":%d}))
         self._audit(by, "fakecd_delete", fname)
         return {"deleted": fname}
 
-    def instance_view(self, inst: VMInstance) -> dict:
+    def instance_view(self, inst: VMInstance, states: dict[str, str] | None = None) -> dict:
+        """``states`` is the ``_libvirt_states()`` table a list call shares across its
+        instances; without it the backend is asked directly."""
         be = self.backend(inst.domain_name)
-        vnc = be.vnc_endpoint()
+        if states is not None and isinstance(be, LibvirtBackend):
+            state = states.get(inst.domain_name, "undefined")
+        else:
+            state = be.state()
+        vnc = be.vnc_endpoint() if state == "running" else None  # no display to ask otherwise
+        caps = self.guest_caps(inst).as_list()
+        hb = self.agent_health.view(inst.id) if state == "running" and "agent" in caps else None
+        work = (
+            self.work_health.view(inst.id, running=state == "running")
+            if self._is_process(inst) and be.spec.probe is not None
+            else None
+        )
         return {
             "id": inst.id,
             "name": inst.name,
             "project": inst.project_id,
             "base": inst.base_id,
             "domain": inst.domain_name,
-            "state": be.state(),
+            "state": state,
             "vnc": f"{vnc[0]}:{vnc[1]}" if vnc else None,
             "capturing": self.monitor.is_capturing(inst.id),
             "created_at": inst.created_at,
@@ -2491,9 +2788,17 @@ print(json.dumps({"ok":ret==0,"ret":int(ret),"width":%d,"height":%d}))
             # `log_sources` is the log-viewer's source list for this OS.
             "os": self._base_os(inst),
             "guest_os": self._guest_module(inst).display_name,
-            "capabilities": self.guest_caps(inst).as_list(),
+            "capabilities": caps,
             "log_sources": self.guest_log_sources(inst),
             "agent_runtime": self.guest_agent_runtime(inst),
+            # heartbeat verdict from the store (no guest round trip): ok/slow/unreachable,
+            # None while stopped, agentless or not yet polled
+            "agent": None if hb is None else self._agent_state(inst, hb),
+            "work": (
+                {key: work[key] for key in ("alive", "reason", "counter", "missing", "checked_at")}
+                if work is not None
+                else None
+            ),
             "debug": self.debug_faculties(
                 inst
             ),  # research/71: eyes/ears/eval availability per guest
@@ -2547,32 +2852,47 @@ print(json.dumps({"ok":ret==0,"ret":int(ret),"width":%d,"height":%d}))
         return src.get("network", "") if src is not None else ""
 
     def list_instances(self, project_id: str | None = None) -> list[dict]:
-        return [self.instance_view(i) for i in self.registry.list_instances(project_id)]
+        instances = self.registry.list_instances(project_id)
+        states = self._libvirt_states() if any(not self._is_process(i) for i in instances) else {}
+        return [self.instance_view(i, states) for i in instances]
 
-    def stop_instance(self, instance_id: str) -> None:
+    def stop_instance(self, instance_id: str, *, force: bool = False, by: str = "system") -> dict:
         inst, be = self._be(instance_id)
-        be.stop()
+        res = self._stop(inst, be, force=force, by=by)
+        self._stop_media(inst.id)  # periodic screenshots + recorder die with the VM
         self.vnc.clear_token(inst.id)
-        self._stop_health_poller(inst.id)  # P3 failover poller (no-op if none)
-        self._stop_tcp_helper(inst.domain_name)  # legacy-TCP proxy (no-op otherwise)
-        self.poll_queue.purge(inst.domain_name)  # drop abandoned poll-rung commands
-        with contextlib.suppress(Exception):
-            self.transparent.clear(inst.id)  # raw-socket :80 DNAT (no-op otherwise)
+        self._wbc_autoconfig_tokens.pop(inst.id, None)  # ends pending wbc auto-config
+        return res
+
+    def _unlink_aux_overlays(self, domain_name: str) -> None:
+        """Delete this domain's macOS aux overlays. vmctl_core.clone_base writes them as
+        <domain>-aux<i>.qcow2 next to the main overlay and returns only the main path, so the
+        registry never records them. Exact-name match: another domain whose name merely starts
+        with this one (rvmc-p-ab vs rvmc-p-abc) keeps its files."""
+        pat = re.compile(re.escape(domain_name) + r"-aux\d+\.qcow2")
+        for p in Path(self.registry.overlays_dir).glob(f"{domain_name}-aux*.qcow2"):
+            if pat.fullmatch(p.name):
+                p.unlink(missing_ok=True)
 
     def destroy_instance(self, instance_id: str) -> None:
         inst, be = self._be(instance_id)
-        be.stop()
-        be.undefine()
+        self._forget_agent_handshake(inst)
+        be.stop()  # hard on purpose: the overlay is deleted next, a clean shutdown saves nothing
+        self._stop_media(inst.id)  # periodic screenshots + recorder die with the VM
+        self._undefine_backend(be)
         Path(inst.overlay_path).unlink(missing_ok=True)
         Path(inst.xml_path).unlink(missing_ok=True)
+        self._unlink_aux_overlays(inst.domain_name)
         self.vnc.clear_token(inst.id)
         self.monitor.stop(inst.id)
-        self._stop_health_poller(inst.id)  # P3 failover poller (no-op if none)
-        self._stop_tcp_helper(inst.domain_name)  # legacy-TCP proxy (no-op otherwise)
-        self.poll_queue.purge(inst.domain_name)  # drop abandoned poll-rung commands
+        self._wbc_autoconfig_tokens.pop(inst.id, None)  # ends pending wbc auto-config
+        self._unlink_agent_socks(inst.domain_name, be)
         with contextlib.suppress(Exception):
-            self.transparent.clear(inst.id)  # raw-socket :80 DNAT (no-op otherwise)
+            if not isinstance(be, ProcessBackend):
+                self.audio_remove_sink(inst.id)  # per-VM null sink (no-op if never created)
+        self.agent_health.forget(inst.id)
         self.registry.remove_instance(instance_id)
+        self.work_health.forget(inst.id)
 
     def rename_instance(
         self, instance_id: str, name: str | None, *, by: str = "system"
@@ -2597,31 +2917,8 @@ print(json.dumps({"ok":ret==0,"ret":int(ret),"width":%d,"height":%d}))
 
     # --- screen -----------------------------------------------------------
     def screenshot(self, instance_id: str) -> bytes:
-        inst, be = self._be(instance_id)
-        # Mac OS 9 (ppc/mac99): the hypervisor `virsh screenshot` 409s on the
-        # screamer-qemu fork (no libpng). Route to the in-guest agent's screenshot
-        # tool instead, reassemble the paged BMP, and convert BMP->PNG controller-
-        # side so the API returns a real PNG exactly like x86. The x86 path below is
-        # left byte-for-byte unchanged.
-        if self._is_mac9(inst):
-            return self._mac9_screenshot_png(instance_id)
+        _, be = self._be(instance_id)
         return be.screenshot()
-
-    def _mac9_screenshot_png(self, instance_id: str) -> bytes:
-        """mac9 PNG screenshot: agent BMP (paged) -> reassemble -> PNG. Raises a
-        RuntimeError (-> 409) only if the agent is genuinely unreachable; the OS
-        itself fully supports this, so it is NOT a CapabilityUnsupported case."""
-        from .guest_bridge import GuestAgentError, bmp_to_png, mac9_screenshot_bmp
-
-        inst = self.registry.get_instance(instance_id)
-        ip = self.backend(inst.domain_name).guest_ip()
-        if not ip:
-            raise RuntimeError("mac9 screenshot unavailable: guest IP unknown (no DHCP lease yet?)")
-        try:
-            bmp = mac9_screenshot_bmp(ip)
-        except GuestAgentError as e:
-            raise RuntimeError(f"mac9 screenshot via agent failed: {e}") from e
-        return bmp_to_png(bmp)
 
     def pointer_input(
         self, instance_id: str, dx: int = 0, dy: int = 0, click: str | None = None
@@ -2630,8 +2927,6 @@ print(json.dumps({"ok":ret==0,"ret":int(ret),"width":%d,"height":%d}))
         guest's broken absolute-cursor mapping (e.g. Mac OS 9 over VNC, where usb-mouse
         is relative and noVNC's absolute positions desync) — the on-screen pointer-pad
         / keyboard-nav drives this. Sends relative motion and/or a button click."""
-        import json
-        import subprocess
 
         inst = self.registry.get_instance(instance_id)
         events: list[dict] = []
@@ -2642,12 +2937,33 @@ print(json.dumps({"ok":ret==0,"ret":int(ret),"width":%d,"height":%d}))
         btn = {"left": "left", "right": "right", "middle": "middle", "double": "left"}.get(
             click or ""
         )
+        # Moves + press go in one batch, the release in a second one after a hold: a
+        # press+release in the SAME batch reaches the guest as a zero-length click, which
+        # Director (polls the mouse per frame) never sees.
+        releases: list[dict] = []
         if btn:
-            for _ in range(2 if click == "double" else 1):
+            for i in range(2 if click == "double" else 1):
                 events.append({"type": "btn", "data": {"button": btn, "down": True}})
-                events.append({"type": "btn", "data": {"button": btn, "down": False}})
+                if i == 0 and click == "double":
+                    events.append({"type": "btn", "data": {"button": btn, "down": False}})
+            releases.append({"type": "btn", "data": {"button": btn, "down": False}})
         if not events:
             return {"ok": False, "error": "no-op"}
+        res = self._send_input_events(inst, events)
+        if releases and res["ok"]:
+            time.sleep(_CLICK_HOLD_S)
+            res = self._send_input_events(inst, releases)
+        return res
+
+    def _send_input_events(self, inst, events: list[dict]) -> dict:
+        if self._is_process(inst):
+            return {"ok": False, "error": "process instances accept input through VNC"}
+        if self._is_q800(inst):
+            try:
+                self.backend(inst.domain_name).input_events(events)
+                return {"ok": True, "error": None}
+            except BackendError as e:
+                return {"ok": False, "error": str(e)[:200]}
         cmd = {"execute": "input-send-event", "arguments": {"events": events}}
         try:
             r = subprocess.run(
@@ -2680,14 +2996,25 @@ print(json.dumps({"ok":ret==0,"ret":int(ret),"width":%d,"height":%d}))
         """
         from .vnc_input import VncError, pointer_action
 
-        _inst, be = self._be(instance_id)
+        inst, be = self._be(instance_id)
         ep = be.vnc_endpoint()
         if not ep:
             return {"ok": False, "error": "no VNC endpoint for this instance"}
         do_click = click in ("left", "click", "double")
+        gain = (
+            1.0
+            if isinstance(be, ProcessBackend)
+            else getattr(self._guest_module(inst), "abs_pointer_gain", 1.0)
+        )
         try:
             res = pointer_action(
-                ep[0], ep[1], int(x), int(y), click=do_click, double=(click == "double")
+                ep[0],
+                ep[1],
+                int(x),
+                int(y),
+                click=do_click,
+                double=(click == "double"),
+                gain=gain,
             )
             return {"ok": True, **res}
         except VncError as e:
@@ -2716,8 +3043,18 @@ print(json.dumps({"ok":ret==0,"ret":int(ret),"width":%d,"height":%d}))
     # transient error, so the MUTATING snapshot ops return a clean 422 with the
     # reason on a mac9 instance instead of a raw 409. (Listing stays a harmless no-op
     # — there are never any snapshots to list.) x86 is unaffected.
+    def _is_mac99(self, inst) -> bool:
+        """ppc/mac99 domain (Mac OS 9 AND OS X Tiger): disks ride in raw qemu:commandline."""
+        try:
+            return (self.catalog().get(inst.base_id).hw.machine or "").lower() == "mac99"
+        except Exception:
+            return False
+
     def _no_snapshots_on_mac9(self, inst) -> None:
-        if self._is_mac9(inst):
+        if self._is_process(inst):
+            return
+        # Keyed on the machine, not the OS label: OS X Tiger is mac99 too and hit the raw 409.
+        if (self._is_mac9(inst) or self._is_mac99(inst)) and not self._is_q800(inst):
             raise CapabilityUnsupported(
                 "snapshots are not supported on this guest OS "
                 f"({self._guest_module(inst).display_name}; base os {self._base_os(inst)!r}): a ppc/mac99 domain's disks ride in raw "
@@ -2727,6 +3064,8 @@ print(json.dumps({"ok":ret==0,"ret":int(ret),"width":%d,"height":%d}))
 
     def snapshot_create(self, instance_id: str, name: str) -> None:
         inst, be = self._be(instance_id)
+        if isinstance(be, ProcessBackend):
+            safe_segment(name, field="snapshot name")
         self._no_snapshots_on_mac9(inst)
         be.snapshot_create(name)
 
@@ -2736,28 +3075,32 @@ print(json.dumps({"ok":ret==0,"ret":int(ret),"width":%d,"height":%d}))
 
     def snapshot_revert(self, instance_id: str, name: str) -> None:
         inst, be = self._be(instance_id)
+        if isinstance(be, ProcessBackend):
+            safe_segment(name, field="snapshot name")
         self._no_snapshots_on_mac9(inst)
+        self._audio_prestart(inst, be)  # a revert may (re)start QEMU
         be.snapshot_revert(name)
-        # Drop any poll-rung command enqueued before the revert — it must not execute
-        # against the reverted state.
-        self.poll_queue.purge(inst.domain_name)
 
     def snapshot_delete(self, instance_id: str, name: str) -> None:
         inst, be = self._be(instance_id)
+        if isinstance(be, ProcessBackend):
+            safe_segment(name, field="snapshot name")
         self._no_snapshots_on_mac9(inst)
         be.snapshot_delete(name)
 
     # --- capture ----------------------------------------------------------
     def capture_start(self, instance_id: str) -> dict:
         inst, be = self._be(instance_id)
+        if isinstance(be, ProcessBackend):
+            raise CapabilityUnsupported("network capture is unavailable for process instances")
         tap = be.tap_interface()
         if not tap:
             raise RuntimeError("no tap device (is the VM running?)")
         # Legacy-TCP guests carry the agent's control traffic on the guest NIC (:9009),
-        # so it lands on the tap. Keep it out of the conservator's pcap (the tcp_helper's
+        # so it lands on the tap. Keep it out of the conservator's pcap (the agent connection's
         # capture-exclusion intent, research/58). vioser guests have nothing to exclude.
         exclude = None
-        if self._is_legacy_tcp(inst):
+        if self._transport_name(inst) == "tcp":
             exclude = f"tcp port {self._agent_tcp_port()}"
         return self.monitor.start(instance_id, tap, exclude=exclude)
 
@@ -2794,11 +3137,7 @@ print(json.dumps({"ok":ret==0,"ret":int(ret),"width":%d,"height":%d}))
         with contextlib.suppress(Exception):
             out["run_state"] = (be.state() or "").strip().lower()
         try:
-            # Read the framebuffer via the mac9-AWARE self.screenshot: on PPC/Mac OS 9 the screamer-qemu
-            # fork 409s on backend.screenshot, so self.screenshot routes it through the in-guest agent.
-            # This makes the rendering signal work on EVERY guest tier, not just x86. (The failover
-            # selector keeps for_controller/backend.screenshot for its virtio-serial independence; this
-            # agent-facing path just wants the real frame, wherever it comes from.)
+            # The backend captures the framebuffer independently of guest responsiveness.
             oracle = LivenessOracle(
                 domain_state=be.state, screendump=lambda: self.screenshot(instance_id)
             )
@@ -2825,11 +3164,13 @@ print(json.dumps({"ok":ret==0,"ret":int(ret),"width":%d,"height":%d}))
             "note": "",
         }
         # 1) guest liveness + process list (via the in-guest agent)
+        proc_total: int | None = None
         try:
-            procs = self.guest_call(instance_id, "list_processes").get("result") or []
+            procs = self.guest_call(instance_id, "list_processes").payload or []
             out["guest_alive"] = True
             names = [str(p.get("name") if isinstance(p, dict) else p) for p in procs]
             out["processes"] = names[:60]
+            proc_total = len(names)
             if expect_process:
                 out["process_running"] = any(expect_process.lower() in n.lower() for n in names)
         except Exception as e:
@@ -2881,15 +3222,78 @@ print(json.dumps({"ok":ret==0,"ret":int(ret),"width":%d,"height":%d}))
         out["looks_alive"] = bool(
             (out["guest_alive"] and out["process_running"] in (None, True)) or render_alive
         )
+        # 5) persist this run for compare_runs (best-effort; None when it could not be written)
+        out["run_id"] = None
+        with contextlib.suppress(Exception):
+            out["run_id"] = self._save_revival_run(instance_id, pid, out, proc_total)
         return out
+
+    def _save_revival_run(
+        self, instance_id: str, pid: str, result: dict, processes_total: int | None = None
+    ) -> str | None:
+        """Write a verify_running result to ``work/revival-runs/<run_id>.json`` with the current
+        save-point id and the OCR text of the screen (``None`` when OCR is unavailable, fails or reads
+        blank twice; ``ocr_status`` says which).
+        The run files live under work/ and are versioned by save-points — they are provenance."""
+        from . import debug, revival_runs
+
+        drive = self.drive(pid)
+        if not drive.exists:
+            return None
+        ocr: str | None = None
+        ocr_status = "unavailable"  # no tesseract on the host: skip the screendump
+        if debug.tesseract_path() is not None:
+            for attempt in range(2):
+                if attempt:  # a frame grabbed mid-repaint can OCR blank: re-grab once
+                    time.sleep(1.0)
+                ocr = None
+                with contextlib.suppress(Exception):
+                    ocr = debug.ocr_png(self.screenshot(instance_id), timeout=10)
+                ocr_status = "failed" if ocr is None else ("ok" if ocr.strip() else "empty")
+                if ocr_status != "empty":
+                    break
+            if ocr_status != "ok":  # blank OCR is a missing observation, not "no text on screen"
+                ocr = None
+        savepoint = ""
+        if (drive.path / ".git").exists():  # head() outside a drive repo would read a parent repo
+            with contextlib.suppress(Exception):
+                savepoint = self.savepoints.head(pid)
+        run_id = revival_runs.new_run_id()
+        path = revival_runs.run_path(drive.work_dir, run_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        snap = {
+            **result,
+            "run_id": run_id,
+            "savepoint": savepoint,
+            "ocr_text": ocr,
+            "ocr_status": ocr_status,  # ok | empty | failed | unavailable
+            "processes_total": processes_total,  # untruncated count; compare skips capped lists
+        }
+        path.write_text(json.dumps(snap, indent=2), encoding="utf-8")
+        return run_id
+
+    def compare_runs(self, project_id: str, run_a: str, run_b: str) -> dict:
+        """Diff two persisted verify_running runs of a project channel by channel (network,
+        processes, liveness, screen_text). Extracts differences; the researcher JUDGES."""
+        from . import revival_runs
+
+        work = self.drive(project_id).work_dir
+        a, b = revival_runs.load_run(work, run_a), revival_runs.load_run(work, run_b)
+        return {
+            "run_a": run_a,
+            "run_b": run_b,
+            "savepoints": {"a": a.get("savepoint", ""), "b": b.get("savepoint", "")},
+            **revival_runs.compare(a, b),
+        }
 
     # ── DEBUG FACULTIES (research/71): the SAME eyes / ears / eval for every guest OS ─────────────
     # Uniform tools with per-OS backends + honest availability; a host-side FLOOR (framebuffer + host
     # capture) guarantees eyes+ears on EVERY tier incl. agentless DOS. Extract signals; the agent JUDGES.
 
     def read_screen(self, instance_id: str) -> dict:
-        """EYES: the current screen as TEXT. OCR the framebuffer (host-side, works on EVERY tier incl.
-        agentless DOS and PPC/Mac OS 9) and, where a guest agent runs, merge the window-tree titles. The
+        """EYES: the current screen as TEXT. OCR the framebuffer plus every window box found in it
+        (host-side, works on EVERY tier incl. agentless DOS and PPC/Mac OS 9) and, where a guest
+        agent runs, merge the window-tree titles. The
         OS writes most failure causes on screen (a missing-DLL dialog, Mac OS 9's 'could not be opened
         because X could not be found', a licence/date error), so this is the agent's primary diagnostic
         eye. Extracts text; the agent JUDGES. Never raises."""
@@ -2907,7 +3311,7 @@ print(json.dumps({"ok":ret==0,"ret":int(ret),"width":%d,"height":%d}))
             out["why"] = "OCR unavailable: tesseract not installed on host"
         else:
             with contextlib.suppress(Exception):
-                txt = debug.ocr_png(self.screenshot(instance_id))
+                txt = debug.ocr_png(self.screenshot(instance_id), windows=True)
                 if txt is not None:
                     out["text"], out["available"] = txt, True
                     out["via"].append("ocr")
@@ -2915,7 +3319,7 @@ print(json.dumps({"ok":ret==0,"ret":int(ret),"width":%d,"height":%d}))
             inst, Capability.AGENT
         ):  # window-tree text where a guest agent runs (Windows)
             with contextlib.suppress(Exception):
-                wins = self.guest_call(instance_id, "list_windows").get("result") or []
+                wins = self.guest_call(instance_id, "list_windows").payload or []
                 titles = [w.get("title") if isinstance(w, dict) else str(w) for w in wins]
                 out["windows"] = [t for t in titles if t][:40]
                 if out["windows"]:
@@ -2943,19 +3347,16 @@ print(json.dumps({"ok":ret==0,"ret":int(ret),"width":%d,"height":%d}))
                 out["log"] = source or "System"
                 out["available"] = True
             elif self._is_mac9(inst):
-                res = self.guest_call(instance_id, "read_logs", kind=(source or "agentbox")).get(
-                    "result"
-                )
-                out["entries"] = res if isinstance(res, list) else ([res] if res else [])
+                logs = self._mac9_instance_logs(inst, source or "agentbox", count)
+                out["entries"] = [
+                    {"msg": line} for log in logs for line in log["text"].splitlines()
+                ]
                 out["log"] = source or "agentbox"
                 out["available"] = bool(out["entries"])
             elif self.has_cap(inst, Capability.READ_LOGS):  # Linux / text
                 cmd = f"journalctl -n {count} --no-pager 2>/dev/null || dmesg | tail -n {count}"
-                res = (
-                    self.guest_call(instance_id, "run_shell", command=cmd, timeout=20).get("result")
-                    or {}
-                )
-                text = str(res.get("stdout") or res.get("output") or "")
+                res = self.guest_call(instance_id, "run_shell", cmd=cmd, timeout=20).kv or {}
+                text = str(res.get("stdout") or "")
                 out["entries"] = [{"msg": ln} for ln in text.splitlines() if ln.strip()][:count]
                 out["log"] = "journal"
                 out["available"] = bool(out["entries"])
@@ -2986,38 +3387,91 @@ print(json.dumps({"ok":ret==0,"ret":int(ret),"width":%d,"height":%d}))
                 "agentless guest — launch by hand (send_key / insert_cd) then use read_screen"
             )
             return out
+        if self._is_mac68k(inst):
+            return self._launch_probe_mac68k(instance_id, command, expect_process, timeout, out)
         if self._is_mac9(inst):
             out["why"] = (
                 "Mac OS 9 launches via the Finder, not a shell — drive it, then read_screen / read_logs"
             )
             return out
         t0 = time.monotonic()
+        timeout = exec_timeout(timeout)
         try:
             res = (
                 self.guest_call(
-                    instance_id, "run_shell", command=command, timeout=timeout, _timeout=timeout + 5
-                ).get("result")
+                    instance_id,
+                    "run_shell",
+                    cmd=command,
+                    timeout=timeout,
+                    _timeout=timeout + GUEST_EXEC_MARGIN,
+                ).kv
                 or {}
             )
         except Exception as e:
             out["why"] = f"launch failed to dispatch: {e}"
             return out
         stderr = str(res.get("stderr") or "")
-        stdout = str(res.get("stdout") or res.get("output") or "")
+        stdout = str(res.get("stdout") or "")
         out.update(
             {
                 "available": True,
-                "exit_code": res.get("exit_code", res.get("code")),
+                "exit_code": int(res["exit"]) if res.get("exit") else None,
                 "stderr": stderr[:2000],
                 "took_s": round(time.monotonic() - t0, 1),
             }
         )
         if expect_process:
             with contextlib.suppress(Exception):
-                procs = self.guest_call(instance_id, "list_processes").get("result") or []
+                procs = self.guest_call(instance_id, "list_processes").payload or []
                 names = [p.get("name") if isinstance(p, dict) else str(p) for p in procs]
                 out["spawned"] = any(expect_process.lower() in str(n).lower() for n in names)
         out.update(debug.scan_failure_text(stderr + "\n" + stdout))
+        return out
+
+    def _launch_probe_mac68k(
+        self, instance_id: str, command: str, expect_process: str, timeout: int, out: dict
+    ) -> dict:
+        """System 7: open the colon path via the Finder (run_app), then diff the process list
+        until a new process appears (or ``expect_process`` shows up) within ``timeout``."""
+
+        t0 = time.monotonic()
+        budget = max(3, int(timeout))
+
+        def left() -> float:  # every guest RPC stays inside the probe's deadline
+            return max(1.0, budget - (time.monotonic() - t0))
+
+        def names() -> list[str]:
+            res = self.guest_call(instance_id, "list_processes", _timeout=left()).payload
+            return [str(p.get("name")) for p in (res or []) if isinstance(p, dict)]
+
+        try:
+            before = set(names())
+            if time.monotonic() - t0 >= budget:  # never launch after the deadline
+                out["why"] = "deadline reached before launch (process list too slow)"
+                return out
+            self.guest_call(instance_id, "run_app", _timeout=left(), path=command)
+        except Exception as e:
+            out["why"] = f"launch failed: {e}"
+            return out
+        out["available"] = True
+        new: list[str] = []
+        seen = False  # judged on a POST-launch observation only (a crash must not count)
+        while True:  # at least one post-launch observation, even with the budget spent
+            time.sleep(1.0)
+            with contextlib.suppress(Exception):
+                now = names()
+                new = [n for n in now if n not in before]
+                seen = (
+                    any(expect_process.lower() in n.lower() for n in now)
+                    if expect_process
+                    else bool(new)
+                )
+            if seen or time.monotonic() - t0 >= budget:
+                break
+        out.update({"new_processes": new, "took_s": round(time.monotonic() - t0, 1)})
+        out["spawned"] = seen
+        if not out["spawned"]:
+            out["why"] = "no new process — check read_screen / the screenshot for an alert"
         return out
 
     def check_running(self, instance_id: str, expect_process: str = "") -> dict:
@@ -3055,11 +3509,14 @@ print(json.dumps({"ok":ret==0,"ret":int(ret),"width":%d,"height":%d}))
         agent = self.has_cap(inst, Capability.AGENT)
         ocr = debug.tesseract_path() is not None
         mac9 = self._is_mac9(inst)
+        launch = "none" if not agent else ("mac9-limited" if mac9 else "full")
+        if agent and self._is_mac68k(inst):
+            launch = "run_app"  # 68k agent: open the path + process diff, no exit code/stderr
         return {
             "read_screen": "full" if (ocr and agent and not mac9) else ("ocr" if ocr else "none"),
             "visual_liveness": "full",
-            "hear_network": "full",
-            "hear_audio": "full",
+            "hear_network": "none" if self._is_process(inst) else "full",
+            "hear_audio": "none" if self._is_process(inst) else "full",
             "read_logs": (
                 "event-log"
                 if self.has_cap(inst, Capability.READ_EVENT_LOG)
@@ -3069,12 +3526,19 @@ print(json.dumps({"ok":ret==0,"ret":int(ret),"width":%d,"height":%d}))
                 if self.has_cap(inst, Capability.READ_LOGS)
                 else "none"
             ),
-            "launch_probe": "none" if not agent else ("mac9-limited" if mac9 else "full"),
+            "launch_probe": launch,
             "check_running": "full",
         }
 
     def record_revival(
-        self, instance_id: str, revived: bool, *, notes: str = "", snapshot: str = "", by: str = "?"
+        self,
+        instance_id: str,
+        revived: bool,
+        *,
+        notes: str = "",
+        snapshot: str = "",
+        compared_with: str = "",
+        by: str = "?",
     ) -> dict:
         """Close the loop: persist the revival OUTCOME to the artwork's drive
         (``work/revival.json``) and move the lifecycle stage to ``workbench``. Auto-saves a screenshot
@@ -3105,6 +3569,16 @@ print(json.dumps({"ok":ret==0,"ret":int(ret),"width":%d,"height":%d}))
             "notes": notes,
             "by": by,
         }
+        if (
+            compared_with
+        ):  # this record's run vs an earlier one; a failed compare is recorded, not fatal
+            try:
+                run_id = (verify or {}).get("run_id")
+                if not run_id:
+                    raise RuntimeError("this revival's verify run was not persisted")
+                record["comparison"] = self.compare_runs(pid, compared_with, run_id)
+            except Exception as e:
+                record["comparison"] = {"run_a": compared_with, "error": str(e)}
         drive.work_dir.mkdir(parents=True, exist_ok=True)
         (drive.work_dir / "revival.json").write_text(json.dumps(record, indent=2), encoding="utf-8")
         m = (
@@ -3234,14 +3708,6 @@ print(json.dumps({"ok":ret==0,"ret":int(ret),"width":%d,"height":%d}))
         self.registry.get_project(project_id)  # KeyError -> 404 if missing
         return self.uploads.list(project_id)
 
-    def add_upload(self, project_id: str, filename: str, data: bytes, by: str) -> dict:
-        self.registry.get_project(project_id)
-        rec = self.uploads.add(project_id, filename, data, by)
-        self._audit(
-            by, "upload_add", project_id, upload=rec["id"], name=rec["name"], size=rec["size"]
-        )
-        return rec
-
     def get_upload(self, project_id: str, upload_id: str) -> dict:
         self.registry.get_project(project_id)
         return self.uploads.get(project_id, upload_id)
@@ -3253,10 +3719,7 @@ print(json.dumps({"ok":ret==0,"ret":int(ret),"width":%d,"height":%d}))
         return rec
 
     # --- chunked host<->guest byte transfer (research/69 file portal) --------
-    # The agent's read_file/write_file speak one JSON-RPC line per call; a whole-file
-    # payload above ~1 MB strains the single-line framing. These loop the new agent
-    # offset/eof args so files of any size move reliably over the ON-BOX agent path
-    # (vioser AF_UNIX / guest TCP over virbr0) — never through the edge/tailnet.
+    # Bound file transfers by both host policy and the negotiated VA1 max_frame.
     def _files_max_bytes(self) -> int:
         return int(self.config.files_max_mb) * 1024 * 1024
 
@@ -3264,105 +3727,77 @@ print(json.dumps({"ok":ret==0,"ret":int(ret),"width":%d,"height":%d}))
         return max(1, int(self.config.files_chunk_kb)) * 1024
 
     def _push_bytes_to_guest(self, instance_id: str, data: bytes, dest_path: str) -> dict:
-        """Write ``data`` into the guest at ``dest_path``, looping write_file with the
-        agent's ``offset`` arg so files above the single-line ceiling transfer reliably.
-
-        SYMMETRIC with :meth:`_pull_guest_bytes`: a non-chunking agent (mac9 / old
-        goldens) IGNORES ``offset``, so a naive offset loop would make every chunk
-        overwrite at 0 and leave only the LAST chunk on the guest (silent corruption).
-        We therefore only chunk when the agent proves it honours ``offset`` (its
-        write_file reply echoes the new end ``offset``); mac9 and any agent that ignores
-        the arg fall back to a single whole-file write."""
-        import base64 as _b64
-
         inst = self.registry.get_instance(instance_id)
-        chunk = self._files_chunk_bytes()
-        total = len(data)
-
-        def _whole(payload: bytes) -> dict:
-            b64 = _b64.b64encode(payload).decode("ascii")
-            if self._is_mac9(inst):
-                # mac9's HTTP agent takes the payload as ``data_b64`` (not content/base64);
-                # sending content/base64 wrote 0 bytes. Single-shot (mac9 doesn't chunk).
-                return self.guest_call(instance_id, "write_file", path=dest_path, data_b64=b64)
-            return self.guest_call(
-                instance_id, "write_file", path=dest_path, content=b64, base64=True
+        hello = self._agent_client(inst).hello()
+        chunk = min(self._files_chunk_bytes(), hello.max_frame - 512)
+        if "b64" in hello.caps:
+            chunk = chunk // 4 * 3
+        if chunk <= 0:
+            raise ProtocolError("max_frame is too small for file transfer")
+        offset = 0
+        while True:
+            piece = data[offset : offset + chunk]
+            reply = self.guest_call(
+                instance_id,
+                "write_file",
+                {
+                    "path": dest_path,
+                    "offset": offset,
+                    "truncate": offset == 0,
+                },
+                piece,
             )
-
-        # Small file, or mac9's non-chunking HTTP agent: single-shot whole-file write.
-        if total <= chunk or self._is_mac9(inst):
-            return _whole(data)
-
-        # First chunk at offset 0 (offset 0 truncates then writes — harmless either way).
-        # Inspect the reply: a chunk-aware agent echoes ``offset`` (the new end position);
-        # an agent that ignored the arg does not → re-write the whole file in one shot so
-        # a legacy agent never ends up with just the last chunk.
-        res: dict = {}
-        off = 0
-        first = True
-        while off < total:
-            piece = data[off : off + chunk]
-            b64 = _b64.b64encode(piece).decode("ascii")
-            res = self.guest_call(
-                instance_id, "write_file", path=dest_path, content=b64, base64=True, offset=off
-            )
-            if first and "offset" not in res.get("result", {}):
-                # non-chunking agent: it ignored offset and wrote piece at 0.
-                return _whole(data)
-            first = False
-            off += len(piece)
-        return res
+            if int(reply.kv["written"]) != len(piece) or int(reply.kv["size"]) != offset + len(
+                piece
+            ):
+                raise ProtocolError("write_file returned a short write or incorrect size")
+            offset += len(piece)
+            if offset == len(data):
+                return reply.kv
 
     def _pull_guest_bytes(self, instance_id: str, guest_path: str) -> bytes:
-        """Read a whole file out of the guest, looping read_file with the agent's
-        ``offset``/``eof`` args. Enforces the ``files_max_mb`` cap. Falls back to a
-        single generous read for non-chunking agents (mac9 / old goldens: no ``eof``
-        key in the reply)."""
-        import base64 as _b64
-
         inst = self.registry.get_instance(instance_id)
+        hello = self._agent_client(inst).hello()
+        chunk = min(self._files_chunk_bytes(), hello.max_frame - 512)
+        if "b64" in hello.caps:
+            chunk = chunk // 4 * 3
+        if chunk <= 0:
+            raise ProtocolError("max_frame is too small for file transfer")
         cap = self._files_max_bytes()
-        chunk = self._files_chunk_bytes()
-
-        def _decode(res: dict) -> bytes:
-            if "base64" in res:
-                return _b64.b64decode(res["base64"])
-            if "data_b64" in res:  # mac9's HTTP agent returns the payload under data_b64
-                return _b64.b64decode(res["data_b64"])
-            if "text" in res:
-                return res["text"].encode("utf-8")
-            raise RuntimeError(f"guest read_file returned no data: {res!r}")
-
-        # mac9 has its own (non-chunking) HTTP agent — single-shot within the cap.
-        if self._is_mac9(inst):
-            res = self.guest_call(
-                instance_id, "read_file", path=guest_path, binary=True, max_bytes=cap
-            ).get("result", {})
-            return _decode(res)
-
-        chunks: list[bytes] = []
-        off = 0
-        first = True
+        data = bytearray()
+        size = None
         while True:
-            res = self.guest_call(
-                instance_id, "read_file", path=guest_path, binary=True, offset=off, max_bytes=chunk
-            ).get("result", {})
-            if first and "eof" not in res:
-                # old / non-chunking agent: it ignored offset and read from the start.
-                # Re-read the whole file in one shot with a generous cap.
-                res = self.guest_call(
-                    instance_id, "read_file", path=guest_path, binary=True, max_bytes=cap
-                ).get("result", {})
-                return _decode(res)
-            first = False
-            piece = _decode(res)
-            chunks.append(piece)
-            off += len(piece)
-            if off > cap:
+            reply = self.guest_call(
+                instance_id,
+                "read_file",
+                {
+                    "path": guest_path,
+                    "offset": len(data),
+                    "length": chunk,
+                },
+            )
+            piece = reply.payload
+            current_size = int(reply.kv["size"])
+            if current_size > cap:
                 raise RuntimeError(f"guest file exceeds the max transfer size ({cap} bytes)")
-            if res.get("eof") or not piece:
-                break
-        return b"".join(chunks)
+            if size is None:
+                size = current_size
+            if (
+                not isinstance(piece, bytes)
+                or size != current_size
+                or int(reply.kv["offset"]) != len(data)
+                or len(piece) > chunk
+                or len(data) + len(piece) > size
+                or reply.kv["eof"] not in ("0", "1")
+            ):
+                raise ProtocolError("invalid read_file response")
+            data.extend(piece)
+            if reply.kv["eof"] == "1":
+                if len(data) != size:
+                    raise ProtocolError("read_file ended before size")
+                return bytes(data)
+            if not piece:
+                raise ProtocolError("read_file made no progress")
 
     def push_upload_to_guest(
         self, instance_id: str, upload_id: str, dest_path: str, by: str
@@ -3386,7 +3821,7 @@ print(json.dumps({"ok":ret==0,"ret":int(ret),"width":%d,"height":%d}))
             "pushed": upload_id,
             "dest": dest_path,
             "bytes": len(data),
-            "result": res.get("result"),
+            "result": res,
         }
 
     # --- host<->guest data-link (CD hack: universal RO host->guest) ----------
@@ -3416,28 +3851,10 @@ print(json.dumps({"ok":ret==0,"ret":int(ret),"width":%d,"height":%d}))
                 )
         return out
 
-    def artwork_add(self, project_id: str, filename: str, data: bytes, by: str) -> dict:
-        from .uploads import sanitize_filename
-
-        self.registry.get_project(project_id)
-        drive = self.drive(project_id)
-        name = sanitize_filename(filename)
-        dest = drive.artwork_dir / name
-        if dest.exists():
-            raise FileExistsError(
-                f"{name!r} already in artwork/ — the original is immutable; "
-                "delete it explicitly first if this was a mistake"
-            )
-        drive.artwork_dir.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(data)
-        self._audit(by, "artwork_add", project_id, name=name, size=len(data))
-        return {"name": name, "size": len(data)}
-
     def artwork_add_stream(self, project_id: str, fileobj, filename: str, by: str) -> dict:
         """Stream the artwork's ORIGINAL bundle to disk (never fully buffered) under the
         ``files_max_mb`` cap. Refuses a name collision (the original is immutable) and
-        raises ValueError if the cap is hit (deleting the partial). Streaming counterpart
-        to :meth:`artwork_add`."""
+        raises ValueError if the cap is hit (deleting the partial)."""
         from .uploads import sanitize_filename
 
         self.registry.get_project(project_id)
@@ -3499,16 +3916,10 @@ print(json.dumps({"ok":ret==0,"ret":int(ret),"width":%d,"height":%d}))
             "status": self.datalink.status(project_id, self._datalink_extra(project_id)),
         }
 
-    def datalink_add(self, project_id: str, filename: str, data: bytes, by: str) -> dict:
-        self.registry.get_project(project_id)
-        rec = self.datalink.add(project_id, filename, data, source="host")
-        self._audit(by, "datalink_add", project_id, name=rec["name"], size=rec["size"])
-        return rec
-
     def datalink_add_stream(self, project_id: str, fileobj, filename: str, by: str) -> dict:
         """Stream a file into the project's data-link folder (never fully buffered) under
         the ``files_max_mb`` cap. Raises ValueError if the cap is hit (deleting the
-        partial). Streaming counterpart to :meth:`datalink_add`."""
+        partial)."""
         self.registry.get_project(project_id)
         rec = self.datalink.add_stream(
             project_id, filename, fileobj, source="host", max_bytes=self._files_max_bytes()
@@ -3713,7 +4124,7 @@ print(json.dumps({"ok":ret==0,"ret":int(ret),"width":%d,"height":%d}))
             "pushed": {"source": source, "key": key},
             "dest": dest_path,
             "bytes": len(data),
-            "result": res.get("result"),
+            "result": res,
         }
 
     # === conservation plugins: author + bind (the workbench deliverable) =======
@@ -3812,14 +4223,17 @@ print(json.dumps({"ok":ret==0,"ret":int(ret),"width":%d,"height":%d}))
     _QEMU_LOG_DIR = Path("/var/log/libvirt/qemu")
 
     def _qemu_log_path(self, inst) -> Path:
+        if self._is_q800(inst):
+            return self.q800_dir(inst.domain_name) / "qemu.log"
+        if self._is_process(inst):
+            return self.process_dir(inst.domain_name) / "process.log"
         return self._QEMU_LOG_DIR / f"{inst.domain_name}.log"
 
     def _tail_file(self, path: Path, lines: int) -> str:
         """Tail the last `lines` of a (possibly root-owned) text file. Reads via the
-        configured docker_cmd's sudo prefix when a direct read is denied, so the
+        configured sudo_cmd prefix when a direct read is denied, so the
         qemu log (root-owned under /var/log/libvirt) is reachable from the service
         user the same way docker/virsh already are."""
-        import shlex
         import subprocess
 
         try:
@@ -3830,11 +4244,10 @@ print(json.dumps({"ok":ret==0,"ret":int(ret),"width":%d,"height":%d}))
             return f"(no qemu log at {path})"
         except PermissionError:
             pass
-        # fall back to a privileged tail using the same escalation docker_cmd uses
-        # (e.g. "sudo -n"). docker_cmd is "<sudo...> docker"; drop the trailing "docker".
-        prefix = shlex.split(self.config.docker_cmd)
-        if prefix and prefix[-1] == "docker":
-            prefix = prefix[:-1]
+        # fall back to a privileged tail via the configured escalation (config.sudo_cmd)
+        from .webstore import _sudo_prefix
+
+        prefix = _sudo_prefix(self.config)
         try:
             r = subprocess.run(
                 [*prefix, "tail", "-n", str(lines), str(path)],
@@ -3915,7 +4328,7 @@ print(json.dumps({"ok":ret==0,"ret":int(ret),"width":%d,"height":%d}))
             out["logs"] = [{"name": str(path), "text": self._tail_file(path, lines)}]
         elif self._is_mac9(inst) and source in self._MAC9_LOG_SOURCES:
             # research/64: route mac9 guest sources to the vmctl-core module's
-            # read_logs over the HTTP agent. Note "agentbox" is mac9's lifecycle log
+            # native VA1 tools. Note "agentbox" is mac9's lifecycle log
             # here (NOT the Windows drwtsn32/app-log reader) — the _is_mac9 guard
             # picks the right reader, so this MUST precede the _EXTRA_LOG_SOURCES
             # branch (which also owns "agentbox" for Windows/Linux).
@@ -3995,20 +4408,32 @@ print(json.dumps({"ok":ret==0,"ret":int(ret),"width":%d,"height":%d}))
         return [{"name": source, "text": f"(unhandled source {source!r})"}]
 
     def _mac9_instance_logs(self, inst, source: str, lines: int) -> list[dict]:
-        """Surface a Mac OS 9 guest-side source (research/64) via the vmctl-core
-        MacOS9Module.read_logs over the HTTP agent. ``source`` is the viewer source
-        name == the module's ``kind`` (agentbox/breadcrumb/diagnostics). Returns the
-        framework's ``[{name, text}]`` shape (LogRecords rendered one-per-line, with
-        level + source prefixes so the existing viewer shows warnings/errors). Never
-        raises a 500 — one bad source becomes a marker line, like the other readers."""
-        mod = self._guest_module(inst)
+        from vmctl_core.guestos.modules.mac_os_7 import AGENT_LOG
+        from vmctl_core.guestos.modules.mac_os_9 import _BREADCRUMB, _FACELESS_LOG
+
+        if source == "diagnostics":
+            from vmctl_core.guestos.modules.mac_os_9 import MacOS9Module
+
+            try:
+                result = self.guest_call(
+                    inst.id, "run_script", lang="python", code=MacOS9Module._DIAG_PY, timeout=40
+                ).kv
+                text = result.get("stdout", "") + result.get("stderr", "")
+            except Exception as e:
+                text = f"(diagnostics unavailable: {e})"
+            return [{"name": source, "text": text}]
+        path = (
+            AGENT_LOG
+            if self._is_mac68k(inst)
+            else (_BREADCRUMB if source == "breadcrumb" else _FACELESS_LOG)
+        )
         try:
-            ctx = self._mac9_context(inst)
-            records = mod.read_logs(ctx, kind=source, count=lines)
+            raw = self._pull_guest_bytes(inst.id, path)
+            charset = self._agent_client(inst).hello().charset
+            text = "\n".join(raw.decode(charset, "replace").splitlines()[-lines:])
         except Exception as e:
-            return [{"name": source, "text": f"(mac9 {source} unavailable: {e})"}]
-        text = self._render_log_records(records)
-        return [{"name": source, "text": text or f"(no {source} output)"}]
+            text = f"(mac9 {source} unavailable: {e})"
+        return [{"name": source, "text": text}]
 
     @staticmethod
     def _render_log_records(records) -> str:
@@ -4036,8 +4461,8 @@ print(json.dumps({"ok":ret==0,"ret":int(ret),"width":%d,"height":%d}))
         offered on Windows/Mac OS 9. Best-effort, never raises a 500."""
         cmd = f"journalctl -n {int(lines)} --no-pager 2>/dev/null || tail -n {int(lines)} /var/log/syslog 2>/dev/null"
         try:
-            r = self.guest_call(inst.id, "run_shell", _timeout=30, command=cmd, timeout=25)
-            text = (r.get("result", {}).get("stdout") or "").strip()
+            r = self.guest_call(inst.id, "run_shell", _timeout=30, cmd=cmd, timeout=25)
+            text = (r.kv.get("stdout") or "").strip()
             return [{"name": "journald", "text": text or "(no guest journal output)"}]
         except Exception as e:
             return [{"name": "journald", "text": f"(guest journald unavailable: {e})"}]
@@ -4241,15 +4666,15 @@ print(json.dumps(out))
         crash/error logs (Dr. Watson drwtsn32.log + app .log files in Temp/AppData)
         and the agent's own log if it writes one. One in-guest python pass, stdlib
         only (works on the XP Py3.4 base). Returns one section per discovered file."""
-        from .guest_bridge import GuestAgentError
+        from vmctl_core.agentwire import AgentError
 
         per_file = max(20, min(int(lines), 2000))
         code = self._GUEST_AGENT_LOG_PY.replace("__TAIL__", str(per_file))
         try:
-            res = self.guest_call(inst.id, "python", _timeout=40, code=code, timeout=35).get(
-                "result", {}
-            )
-        except (GuestAgentError, RuntimeError) as e:
+            res = self.guest_call(
+                inst.id, "run_script", lang="python", _timeout=40, code=code, timeout=35
+            ).kv
+        except (AgentError, OSError, RuntimeError) as e:
             return [{"name": "guest agent/app logs", "text": f"(guest unreachable: {e})"}]
         stdout = (res.get("stdout") or "").strip()
         stderr = (res.get("stderr") or "").strip()
@@ -4459,9 +4884,9 @@ sys.stdout.write(json.dumps(out))
                 raise ValueError(f"invalid event-log name {log!r}")
         count = max(1, min(int(count), 500))
         code = self._GUEST_EVTLOG_PY.replace("__LOG__", log).replace("__COUNT__", str(count))
-        r = self.guest_call(instance_id, "python", _timeout=60, code=code, timeout=55).get(
-            "result", {}
-        )
+        r = self.guest_call(
+            instance_id, "run_script", lang="python", _timeout=60, code=code, timeout=55
+        ).kv
         import json as _j
 
         stdout = (r.get("stdout") or "").strip()
@@ -4486,7 +4911,7 @@ sys.stdout.write(json.dumps(out))
     # Allowed enums (kept here so the API/UI and validation agree on one source):
     _HW_DISPLAY_MODELS = ("qxl", "vga", "cirrus", "virtio")
     _HW_NET_MODELS = ("rtl8139", "e1000", "pcnet", "ne2k_pci", "virtio", "none")
-    _HW_SOUND_MODELS = ("none", "ac97", "ich6", "sb16", "es1370", "pcspk")
+    _HW_SOUND_MODELS = ("none", "ac97", "ich6", "ich9", "sb16", "es1370", "pcspk")
     _HW_BOOT_DEVS = ("hd", "cdrom")
     _HW_MACHINES = ("pc-i440fx", "q35")
     # `autostart` is the only knob that applies immediately (it's a virsh flag, not
@@ -4542,6 +4967,23 @@ sys.stdout.write(json.dumps(out))
         devices come back as "none"/sensible defaults so the form always renders.
         """
         import xml.etree.ElementTree as _ET
+
+        if self._is_process(self.registry.get_instance(instance_id)):
+            raise CapabilityUnsupported("process hardware is fixed in process.json")
+        if self._is_q800(self.registry.get_instance(instance_id)):
+            _, be = self._be(instance_id)
+            return {  # fixed Quadra 800 board; only memory is a knob
+                "memory_mb": int(be.get_settings()["memory_mb"]),
+                "vcpus": 1,
+                "display_model": "q800-nubus",
+                "video_ram_kib": 0,
+                "net_model": "dp83932",
+                "sound_model": "easc",
+                "boot": "hd",
+                "usb_tablet": False,
+                "autostart": False,
+                "machine": "q800",
+            }
 
         _, be = self._be(instance_id)
         # read the persistent config so the form reflects pending changes that
@@ -4605,7 +5047,7 @@ sys.stdout.write(json.dumps(out))
         """Apply ONLY the friendly knobs to the domain XML and redefine it.
 
         `changes` is a dict with any subset of the get_hardware() keys; None/absent
-        values are left untouched. Returns
+        values are left untouched (q800: only memory_mb, applied on next start). Returns
         {applied:[...], deferred:[...], shutdown_required:bool, running:bool, note}.
         Device-topology changes (NIC/sound/machine/display) are written to the
         persistent config but only take effect on the next boot — we report that
@@ -4618,6 +5060,23 @@ sys.stdout.write(json.dumps(out))
 
         # normalise: drop keys explicitly set to None
         changes = {k: v for k, v in (changes or {}).items() if v is not None}
+        if isinstance(be, ProcessBackend):
+            raise CapabilityUnsupported("process hardware is fixed in process.json")
+        if self._is_q800(_inst):
+            hw = self.get_hardware(instance_id)
+            other = sorted(k for k, v in changes.items() if k != "memory_mb" and hw.get(k) != v)
+            if other:
+                raise CapabilityUnsupported(f"q800 hardware is fixed (only memory_mb): {other}")
+            if "memory_mb" in changes:
+                be.set_settings(memory_mb=int(changes["memory_mb"]))
+            return {
+                "applied": [],
+                "deferred": ["memory_mb"] if "memory_mb" in changes else [],
+                "shutdown_required": running and "memory_mb" in changes,
+                "running": running,
+                "note": "q800: memory takes effect on the next start",
+                "hardware": self.get_hardware(instance_id),
+            }
 
         # autostart lives outside the XML — apply via the existing settings path.
         autostart = changes.pop("autostart", None)
@@ -4676,12 +5135,16 @@ sys.stdout.write(json.dumps(out))
         _check("sound_model", self._HW_SOUND_MODELS)
         _check("boot", self._HW_BOOT_DEVS)
         _check("machine", self._HW_MACHINES)
-        if "memory_mb" in changes and int(changes["memory_mb"]) < 64:
-            raise ValueError("memory_mb must be >= 64")
+        if "memory_mb" in changes and not (64 <= int(changes["memory_mb"]) <= self._host_ram_mb()):
+            raise ValueError(f"memory_mb must be 64..{self._host_ram_mb()} (host RAM)")
         if "vcpus" in changes and not (1 <= int(changes["vcpus"]) <= 64):
             raise ValueError("vcpus must be 1..64")
-        if "video_ram_kib" in changes and int(changes["video_ram_kib"]) < 1024:
-            raise ValueError("video_ram_kib must be >= 1024")
+        if "video_ram_kib" in changes and not (1024 <= int(changes["video_ram_kib"]) <= 262144):
+            raise ValueError("video_ram_kib must be 1024..262144")
+
+    @staticmethod
+    def _host_ram_mb() -> int:
+        return os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") // (1024 * 1024)
 
     def _apply_hw_to_xml(self, root, changes: dict) -> None:
         """Mutate the parsed domain tree in place for the given friendly knobs."""
@@ -4793,6 +5256,7 @@ sys.stdout.write(json.dumps(out))
 
     def export_domain_xml(self, instance_id: str) -> tuple[str, str]:
         """Raw domain XML for download. Returns (xml, suggested_filename)."""
+        self._require_libvirt_xml(instance_id)
         inst, be = self._be(instance_id)
         return be.dumpxml(), f"{inst.domain_name}.xml"
 
@@ -4863,6 +5327,11 @@ sys.stdout.write(json.dumps(out))
             by, "screenshot_periodic_start", instance_id, project=inst.project_id, interval=interval
         )
         return st
+
+    def _stop_media(self, instance_id: str) -> None:
+        """Stop the periodic screenshot thread and the recorder of a VM that is going down."""
+        self._media()["shots"].stop_periodic(instance_id)
+        self.record_stop(instance_id, by="system")
 
     def screenshot_periodic_stop(self, instance_id: str, by: str = "?") -> dict:
         st = self._media()["shots"].stop_periodic(instance_id)
@@ -4976,31 +5445,59 @@ sys.stdout.write(json.dumps(out))
     def audio_ensure_sink(self, instance_id: str) -> dict:
         """Idempotently create the per-VM null sink rvmc-<iid> (and thus its
         .monitor source) on the running daemon. No-op if the daemon is down."""
-        import subprocess as _sp
 
         name = self._sink_name(instance_id)
         if not self.audio_daemon_ok():
             return {"ok": False, "sink": name, "reason": "audio daemon not running"}
+        self._audio_ensure_default()
         if self._pactl_sink_exists(name):
             return {"ok": True, "sink": name, "created": False}
         try:
-            _sp.run(
-                [
-                    "pactl",
-                    "load-module",
-                    "module-null-sink",
-                    f"sink_name={name}",
-                    f"sink_properties=device.description=rvmc-{instance_id}",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=6,
-                check=True,
-                env=self._pactl_env(),
+            self._pactl(
+                "load-module",
+                "module-null-sink",
+                f"sink_name={name}",
+                f"sink_properties=device.description=rvmc-{instance_id}",
             )
         except Exception as e:
             return {"ok": False, "sink": name, "reason": str(e)}
         return {"ok": True, "sink": name, "created": True}
+
+    _DEFAULT_SINK = "rvmc-default"
+
+    def _pactl(self, *args: str) -> None:
+        import subprocess as _sp
+
+        _sp.run(
+            ["pactl", *args],
+            capture_output=True,
+            text=True,
+            timeout=6,
+            check=True,
+            env=self._pactl_env(),
+        )
+
+    def _audio_ensure_default(self) -> None:
+        """Keep the VM sinks out of the host defaults. Otherwise the first per-VM null sink
+        becomes the default sink AND (via its monitor) the default source: every QEMU capture
+        input (libvirt sets no in.name) then hears that VM as its microphone, and every
+        untargeted host stream plays into that VM's browser audio. A silent rvmc-default
+        sink takes both roles. Best-effort: a failure here must not block the VM's own sink."""
+        import logging
+
+        d = self._DEFAULT_SINK
+        try:
+            if not self._pactl_sink_exists(d):
+                self._pactl(
+                    "load-module",
+                    "module-null-sink",
+                    f"sink_name={d}",
+                    "sink_properties=device.description=rvmc-default-silent",
+                )
+            self._pactl("set-default-sink", d)
+            self._pactl("set-default-source", f"{d}.monitor")
+        except Exception as e:
+            logging.getLogger(__name__).warning("audio: could not set %s as host default: %s", d, e)
 
     def audio_remove_sink(self, instance_id: str) -> dict:
         """Unload the per-VM null sink (frees the daemon module). Best-effort."""
@@ -5040,6 +5537,8 @@ sys.stdout.write(json.dumps(out))
         instead write raw PCM to <state_dir>/audio/<iid>.pcm. We probe the FIFO
         first, then the live monitor (only if the daemon AND the sink exist), so
         audio_status.available is honest: no daemon/sink -> None -> WS 4404."""
+        if self._is_process(self.registry.get_instance(instance_id)):
+            return None
         sd = Path(self.config.state_dir)
         fifo = sd / "audio" / f"{instance_id}.pcm"
         if fifo.exists():
@@ -5065,6 +5564,17 @@ sys.stdout.write(json.dumps(out))
         return s
 
     def audio_status(self, instance_id: str) -> dict:
+        if self._is_process(self.registry.get_instance(instance_id)):
+            return {
+                "available": False,
+                "source": None,
+                "format": None,
+                "streaming": False,
+                "daemon": False,
+                "sink": None,
+                "sink_present": False,
+                "hint": "audio capture is unavailable for process instances",
+            }
         src = self.audio_source(instance_id)
         s = self._media()["streamers"].get(instance_id)
         daemon = self.audio_daemon_ok()
@@ -5088,71 +5598,149 @@ sys.stdout.write(json.dumps(out))
             ),
         }
 
-    def set_audio_capture(
-        self, instance_id: str, enable: bool = True, sound_model: str = "ich6", by: str = "?"
-    ) -> dict:
-        """Make a VM's sound host-capturable so it can be streamed to the browser.
+    def _audio_capture_on(self, inst, be) -> bool:
+        """Is the VM defined to play into its null sink (set_audio_capture enabled)?"""
+        if isinstance(be, ProcessBackend):
+            return False
+        if isinstance(be, Q800Backend):
+            return bool(be.spec().get("audio_sink"))
+        import xml.etree.ElementTree as _ET
 
-        Two coordinated halves:
-          1. Host: ensure the per-VM null sink rvmc-<iid> exists on the running
-             PipeWire daemon (its .monitor is what the streamer captures).
-          2. Domain: rewrite <audio> to libvirt's native PipeWire backend whose
-             output PLAYS INTO that null sink (QEMU `out.name=<sink>`), and ensure
-             a <sound> card exists (coordinates with the Hardware form's
-             sound_model). Applies on next boot (define never touches a running
-             domain), so the caller must reboot the VM for guest audio to route.
+        sink = self._sink_name(inst.id)
+        root = _ET.fromstring(be.dumpxml())
+        return any(o.get("name") == sink for o in root.iterfind("./devices/audio/output"))
 
-        Requires the host audio daemon (deploy/audio-daemon-setup.sh). With it
-        down, the sink can't be created and audio_status.available stays False
-        (the websocket then closes 4404). enable=False reverts <audio> to 'none'
-        and unloads the null sink."""
+    def _audio_prestart(self, inst, be) -> None:
+        """Recreate a capture VM's null sink before QEMU connects: pactl null sinks die
+        with the PipeWire daemon (host reboot), and a stream whose target sink is missing
+        lands on the default sink, where the streamer cannot hear it. Best-effort."""
+        with contextlib.suppress(Exception):
+            if self._audio_capture_on(inst, be):
+                self.audio_ensure_sink(inst.id)
+
+    @staticmethod
+    def _strip_cmdline_audiodev(root) -> None:
+        """Drop '-audiodev <spec>' pairs from <qemu:commandline>: the libvirt <audio>
+        element is the one audiodev (a duplicate id is silently ignored by the screamer
+        fork, QEMU 7.2: the first -audiodev wins)."""
+        cl = root.find("{http://libvirt.org/schemas/domain/qemu/1.0}commandline")
+        if cl is None:
+            return
+        args = list(cl)
+        for i, a in enumerate(args):
+            if a.get("value") == "-audiodev":
+                cl.remove(a)
+                if i + 1 < len(args):
+                    cl.remove(args[i + 1])
+
+    def _apply_audio(self, iid: str, be, base, *, enable: bool, sound_model: str | None):
+        """Define ``be`` to play into (or stop playing into) the null sink rvmc-<iid>.
+        Pure definition change (applies on next boot); no registry, no sink, no audit.
+        Returns (family, sound_model, new_xml_or_None) — the caller defines the XML
+        (set_xml for a registered instance, define_xml during creation).
+
+          * x86 libvirt: <sound model> (explicit > catalog hw.sound > ac97) + <audio>.
+          * ppc/mac99 (screamer fork): onboard screamer, no <sound> knob; any
+            '-audiodev' in <qemu:commandline> is removed (QEMU 7.2 binds the screamer
+            to the FIRST audiodev — libvirt's own — and ignores a duplicate id).
+          * q800 (process backend): onboard ASC; the instance definition's audio_sink
+            makes the launcher emit '-audiodev pipewire,id=snd0,out.name=rvmc-<iid>'
+            (needs an emulator image with the pipewire driver, >= 11.1.1-zkm2).
+        libvirt families use <audio type='pulseaudio'> into pipewire-pulse: the ppc
+        screamer fork has no pipewire driver, and one backend for both keeps one path."""
         import os as _os
         import xml.etree.ElementTree as _ET
 
-        inst, be = self._be(instance_id)
+        if isinstance(be, ProcessBackend):
+            raise CapabilityUnsupported("audio capture is unavailable for process instances")
+        sink = self._sink_name(iid)
+        if isinstance(be, Q800Backend):
+            be.set_settings(audio_sink=sink if enable else "")
+            return "q800", None, None
         root = _ET.fromstring(self._hw_persistent_xml(be))
         devices = root.find("devices")
         if devices is None:
             devices = _ET.SubElement(root, "devices")
-
-        # sound card (reuse the same model set the Hardware form validates)
-        if enable and sound_model not in self._HW_SOUND_MODELS:
-            raise ValueError(f"sound_model={sound_model!r} not one of {self._HW_SOUND_MODELS}")
-        snd = devices.find("sound")
-        if enable:
+        onboard = (base.hw.machine or "").lower() == "mac99"
+        family = "ppc" if onboard else "x86"
+        if onboard:
+            sound_model = None
+            self._strip_cmdline_audiodev(root)
+        elif enable:
+            hw_sound = base.hw.sound if base.hw.sound not in ("", "onboard") else ""
+            sound_model = sound_model or hw_sound or "ac97"
+            if sound_model not in self._HW_SOUND_MODELS or sound_model == "none":
+                raise ValueError(
+                    f"sound_model={sound_model!r} not one of {self._HW_SOUND_MODELS[1:]}"
+                )
+            snd = devices.find("sound")
             if snd is None:
                 snd = _ET.SubElement(devices, "sound")
             snd.set("model", sound_model)
-        # rewrite <audio>
         for a in devices.findall("audio"):
             devices.remove(a)
-        sink = self._sink_name(instance_id)
-        sink_result = None
         if enable:
-            sink_result = self.audio_ensure_sink(instance_id)
             runtime_dir = _os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{_os.getuid()}")
             au = _ET.SubElement(
-                devices, "audio", {"id": "1", "type": "pipewire", "runtimeDir": runtime_dir}
+                devices,
+                "audio",
+                {"id": "1", "type": "pulseaudio", "serverName": f"unix:{runtime_dir}/pulse/native"},
             )
-            # name == target sink (QEMU out.name); streamName is the cosmetic
-            # stream label that shows up in the graph.
-            _ET.SubElement(au, "output", {"name": sink, "streamName": f"rvmc-{instance_id}"})
+            _ET.SubElement(au, "output", {"name": sink, "streamName": sink})
         else:
             _ET.SubElement(devices, "audio", {"id": "1", "type": "none"})
-            self.audio_remove_sink(instance_id)
+        return family, (sound_model if enable else None), _ET.tostring(root, encoding="unicode")
 
-        self.set_xml(instance_id, _ET.tostring(root, encoding="unicode"), by=by)
+    def _default_audio(self, iid: str, be, base) -> None:
+        """New instance of a base with hw.sound: capture on from the first boot (called
+        between define and start). Best-effort: a failure leaves the VM silent, never
+        blocks the clone (e.g. a q800 image without the pipewire driver)."""
+        if isinstance(be, ProcessBackend) or not base.hw.sound:
+            return
+        try:
+            _family, _model, xml = self._apply_audio(iid, be, base, enable=True, sound_model=None)
+            if xml is not None:
+                be.define_xml(xml)
+            self.audio_ensure_sink(iid)
+        except Exception as e:
+            import logging
+
+            logging.getLogger(__name__).warning(
+                "default audio for %s (%s) not applied: %s", iid, base.id, e
+            )
+
+    def set_audio_capture(
+        self, instance_id: str, enable: bool = True, sound_model: str | None = None, by: str = "?"
+    ) -> dict:
+        """Make a VM's sound host-capturable so it can be streamed to the browser: its
+        audio backend plays into the per-VM PipeWire null sink rvmc-<iid> (ensured here),
+        the streamer captures its .monitor. Per-family details: _apply_audio. Applies on
+        next boot/start. Requires the host audio daemon (deploy/audio-daemon-setup.sh).
+        enable=False reverts to a silent audiodev and unloads the null sink."""
+        inst, be = self._be(instance_id)
+        base = self.catalog().get(inst.base_id)
+        family, sound_model, xml = self._apply_audio(
+            instance_id, be, base, enable=enable, sound_model=sound_model
+        )
+        if xml is not None:
+            self.set_xml(instance_id, xml, by=by)
+        sink_result = self.audio_ensure_sink(instance_id) if enable else None
+        if not enable:
+            self.audio_remove_sink(instance_id)
         self._audit(
             by,
             "set_audio_capture",
             instance_id,
             project=inst.project_id,
             enable=enable,
-            sound_model=sound_model if enable else None,
+            family=family,
+            sound_model=sound_model,
         )
         out = {
             "ok": True,
             "enable": enable,
+            "family": family,
+            "sound_model": sound_model,
             "note": "applies on next boot/restart",
             "audio_status": self.audio_status(instance_id),
         }
@@ -5162,53 +5750,30 @@ sys.stdout.write(json.dumps(out))
 
 
 # ===========================================================================
-# APPEND-ONLY: guest Firefox hardening for archived content through the wbc proxy
+# APPEND-ONLY: guest Firefox CA trust + hardening for archived content through the wbc proxy
 # ---------------------------------------------------------------------------
-# Problem: even with the MITM root CA trusted (the HTTPS work above), Firefox
-# still refuses archived https because of HSTS — the cached
+# Problem: even with the MITM root CA in the OS store, Firefox keeps its OWN NSS
+# store and refuses archived https because of HSTS — the cached
 # SiteSecurityServiceState.txt PLUS the compiled-in preload list force https on
 # many domains AND forbid cert overrides/downgrades. Conservation owns the VM and
-# serves period content, so HSTS must be OFF in the guest browser. While we're in
-# the profile we also (a) point Firefox's OWN proxy (type=1) at the wbc address —
-# more robust than relying on FF reading WinINET via type=5 — and (b) relax
-# over-strict TLS / mixed-content so old period pages render.
+# serves period content, so HSTS must be OFF in the guest browser. We also relax
+# over-strict TLS / mixed-content so old period pages render. No proxy prefs: the
+# host intercepts the guest's :80/:443 (rvmc.transparent).
 #
-# All of this rides the SAME AutoConfig (mozilla.cfg lockPref) + per-profile
-# user.js mechanism the CA-install path already uses (Firefox 52 ESR predates
-# policies.json). Folded into wbc_apply_guest_proxy + the CA-install path so it
-# happens automatically when a VM gets the wbc proxy. The flags live in
-# rvmc/config.py (wbc_guest_firefox_proxy / _disable_hsts / _relax_tls).
+# All of this rides an AutoConfig (mozilla.cfg lockPref) + per-profile user.js
+# (Firefox 52 ESR predates policies.json). Run from the CA-install path. The flags
+# live in rvmc/config.py (wbc_guest_disable_hsts / _relax_tls).
 # ===========================================================================
 
-# Windows guest: rewrite the FF AutoConfig (mozilla.cfg) so it carries BOTH the
-# enterprise-roots line (CA trust, idempotent) AND our HSTS/proxy/TLS prefs; then
-# append the same prefs to every profile's user.js and wipe the cached HSTS store.
-# Placeholders __PROXY_HOST__/__PROXY_PORT__/__NO_PROXY__/__FLAGS_JSON__ are filled
-# by the controller. Self-contained (XP guest Python 3.4). Prints JSON.
-_WIN_FF_HARDEN_PY = r"""
-import os, glob, json
+# Shared by the Windows and Linux scripts: the pref set, user.js rewrite (replaces an
+# earlier rvmc block, keeps foreign lines) and the HSTS wipe. __FLAGS_PY__ is filled
+# by the controller. Python 2/3 (XP guest 3.4).
+_FF_PREFS_PY = r"""
 FLAGS = __FLAGS_PY__
-HOST = "__PROXY_HOST__"
-PORT = int("__PROXY_PORT__")
-NOPROXY = "__NO_PROXY__"
-out = {"autoconfig": [], "user_js": [], "hsts_cleared": [], "errors": []}
 
-# The pref lines we want everywhere. enterprise_roots stays so this block is also
-# a valid CA-trust apply (idempotent w/ the CA path). Build lockPref() for the
-# AutoConfig and user_pref() for user.js from one source of truth.
+# one source of truth for lockPref() in the AutoConfig and user_pref() in user.js
 def _prefs():
     p = [("security.enterprise_roots.enabled", True)]
-    if FLAGS.get("proxy"):
-        p += [
-            ("network.proxy.type", 1),
-            ("network.proxy.http", HOST),
-            ("network.proxy.http_port", PORT),
-            ("network.proxy.ssl", HOST),
-            ("network.proxy.ssl_port", PORT),
-            ("network.proxy.share_proxy_settings", True),
-            ("network.proxy.no_proxies_on", NOPROXY),
-            ("network.proxy.allow_hijacking_localhost", True),
-        ]
     if FLAGS.get("hsts"):
         p += [
             ("network.stricttransportsecurity.preloadlist", False),
@@ -5235,9 +5800,47 @@ def _fmt(fn, k, v):
     return '%s("%s", %s);\n' % (fn, k, val)
 
 PREFS = _prefs()
+MARK = "// rvmc wbc"
 
-# 1) install-dir AutoConfig (mozilla.cfg) — rewrite in full from our pref set so a
-#    re-apply is idempotent and never duplicates lines.
+def _rewrite_user_js(pp):
+    # drop an earlier rvmc block (marker lines + the prefs we own), keep foreign lines, append ours
+    fp = os.path.join(pp, "user.js")
+    keep = []
+    if os.path.isfile(fp):
+        owned = tuple('user_pref("%s"' % k for k, _ in PREFS)
+        for ln in open(fp).read().splitlines(True):
+            s = ln.strip()
+            if s.startswith(MARK) or s.startswith(owned):
+                continue
+            keep.append(ln)
+    while keep and not keep[-1].strip():
+        keep.pop()
+    if keep and not keep[-1].endswith("\n"):
+        keep[-1] += "\n"
+    block = MARK + " hardening (CA trust + HSTS off + TLS)\n"
+    block += "".join(_fmt("user_pref", k, v) for k, v in PREFS)
+    open(fp, "w").write("".join(keep) + block)
+
+def _wipe_hsts(pp):
+    for name in ("SiteSecurityServiceState.txt", "SecurityPreloadState.txt"):
+        fp = os.path.join(pp, name)
+        try:
+            if os.path.isfile(fp):
+                open(fp, "w").close()   # truncate: cached pins must not override prefs
+                out["hsts_cleared"].append(fp)
+        except Exception as e:
+            out["errors"].append("hsts %s: %s" % (fp, e))
+"""
+
+# Windows guest: rewrite the AutoConfig (mozilla.cfg) in full with the enterprise-roots
+# line, the NSS CA import (__CA_B64__) and the HSTS/TLS prefs; rewrite every profile's
+# user.js; wipe the cached HSTS store. Prints JSON.
+_WIN_FF_HARDEN_PY = (
+    "import os, glob, json\n"
+    'out = {"autoconfig": [], "user_js": [], "hsts_cleared": [], "errors": []}\n'
+    + _FF_PREFS_PY
+    + r"""
+# 1) install-dir AutoConfig (mozilla.cfg) — rewritten in full from our pref set.
 ffdirs = []
 for root in [os.environ.get("ProgramFiles",""), os.environ.get("ProgramFiles(x86)","")]:
     if root:
@@ -5251,7 +5854,7 @@ for d in dict.fromkeys(ffdirs):
         if not os.path.isdir(prefdir):
             os.makedirs(prefdir)
         open(os.path.join(prefdir, "autoconfig.js"), "w").write(
-            "// rvmc wbc: AutoConfig (CA trust + HSTS off + proxy)\n"
+            "// rvmc wbc: AutoConfig (CA trust + HSTS off)\n"
             'pref("general.config.filename", "mozilla.cfg");\n'
             'pref("general.config.obscure_value", 0);\n')
         cfg = "//\n"  # mozilla.cfg MUST start with a comment line
@@ -5262,7 +5865,7 @@ for d in dict.fromkeys(ffdirs):
         # privileged AutoConfig JS context (x509certdb.addCertFromBase64 with the
         # "trust as CA for TLS" flag "C,,"). Idempotent: NSS dedupes by cert.
         CA_B64 = "__CA_B64__"
-        if CA_B64 and CA_B64 != "":
+        if CA_B64:
             cfg += (
                 "try {\n"
                 '  var certdb = Components.classes["@mozilla.org/security/x509certdb;1"]\n'
@@ -5282,95 +5885,54 @@ if os.path.isdir(profroot):
         if not os.path.isdir(pp):
             continue
         try:
-            block = "\n// rvmc wbc hardening (CA trust + HSTS off + proxy + TLS)\n"
-            for k, v in PREFS:
-                block += _fmt("user_pref", k, v)
-            with open(os.path.join(pp, "user.js"), "a") as f:
-                f.write(block)
+            _rewrite_user_js(pp)
             out["user_js"].append(prof)
         except Exception as e:
             out["errors"].append("user_js %s: %s" % (prof, e))
         if FLAGS.get("hsts"):
-            # empty the dynamic HSTS/HPKP store so cached pins don't override prefs.
-            for name in ("SiteSecurityServiceState.txt", "SecurityPreloadState.txt"):
-                fp = os.path.join(pp, name)
-                try:
-                    if os.path.isfile(fp):
-                        open(fp, "w").close()   # truncate to empty
-                        out["hsts_cleared"].append(os.path.join(prof, name))
-                except Exception as e:
-                    out["errors"].append("hsts %s: %s" % (fp, e))
+            _wipe_hsts(pp)
 print(json.dumps(out))
 """
+)
 
-# Linux guest: same intent via per-profile user.js + HSTS wipe (FF reads the
-# system store for the CA already; here we add proxy/HSTS/TLS prefs).
-_LINUX_FF_HARDEN_SH = r"""
-python3 - "$@" <<'PYEOF' 2>/dev/null || python - "$@" <<'PYEOF'
-import os, json, glob
-FLAGS = __FLAGS_PY__
-HOST = "__PROXY_HOST__"; PORT = int("__PROXY_PORT__"); NOPROXY = "__NO_PROXY__"
-out = {"user_js": [], "hsts_cleared": [], "errors": []}
-def prefs():
-    p = []
-    if FLAGS.get("proxy"):
-        p += [("network.proxy.type",1),("network.proxy.http",HOST),("network.proxy.http_port",PORT),
-              ("network.proxy.ssl",HOST),("network.proxy.ssl_port",PORT),
-              ("network.proxy.share_proxy_settings",True),("network.proxy.no_proxies_on",NOPROXY)]
-    if FLAGS.get("hsts"):
-        p += [("network.stricttransportsecurity.preloadlist",False),("security.cert_pinning.enforcement_level",0)]
-    if FLAGS.get("tls"):
-        p += [("security.mixed_content.block_active_content",False),("security.tls.version.min",1)]
-    return p
-def fmt(k,v):
-    val = "true" if v is True else "false" if v is False else (str(v) if isinstance(v,int) else '"%s"'%v)
-    return 'user_pref("%s", %s);\n'%(k,val)
+# Linux guest: same intent via per-profile user.js + HSTS wipe (FF reads the system
+# store for the CA through policies.json ImportEnterpriseRoots already).
+_LINUX_FF_HARDEN_SH = (
+    "(command -v python3 >/dev/null && python3 - || python -) <<'PYEOF'\n"
+    "import os, json, glob\n"
+    'out = {"user_js": [], "hsts_cleared": [], "errors": []}\n'
+    + _FF_PREFS_PY
+    + r"""
 for base in [os.path.expanduser("~/.mozilla/firefox"), "/root/.mozilla/firefox"]:
     for pp in glob.glob(os.path.join(base, "*.*")):
-        if not os.path.isdir(pp): continue
+        if not os.path.isdir(pp):
+            continue
         try:
-            with open(os.path.join(pp,"user.js"),"a") as f:
-                f.write("\n// rvmc wbc hardening\n"+"".join(fmt(k,v) for k,v in prefs()))
+            _rewrite_user_js(pp)
             out["user_js"].append(pp)
         except Exception as e:
             out["errors"].append(str(e))
         if FLAGS.get("hsts"):
-            fp=os.path.join(pp,"SiteSecurityServiceState.txt")
-            try:
-                if os.path.isfile(fp): open(fp,"w").close(); out["hsts_cleared"].append(fp)
-            except Exception as e: out["errors"].append(str(e))
+            _wipe_hsts(pp)
 print(json.dumps(out))
 PYEOF
 """
+)
 
 
 def _wbc_apply_guest_firefox(self, instance_id: str, *, by: str = "?") -> dict:
-    """Harden the guest's Firefox profile(s) so archived content loads through the
-    wbc proxy: disable HSTS (preload + wipe cached state), point FF's OWN proxy at
-    the wbc address, and relax over-strict TLS/mixed-content for period pages.
-    Rides the AutoConfig + user.js mechanism. Idempotent; best-effort.
-
-    Folded into wbc_apply_guest_proxy and the CA-install path. Gated by the
-    config flags wbc_guest_firefox_proxy / _disable_hsts / _relax_tls."""
+    """Make the guest's Firefox trust the project CA and load archived content: enterprise
+    roots + (Windows) a direct NSS import of the CA, HSTS off (preload + wipe cached state),
+    over-strict TLS/mixed-content relaxed for period pages. AutoConfig + user.js, both
+    rewritten in full, so a rerun is idempotent. Gated by wbc_guest_disable_hsts /
+    _relax_tls; the CA trust always applies."""
     inst = self.registry.get_instance(instance_id)
     pid = inst.project_id
     cfg = self.config
     flags = {
-        "proxy": bool(getattr(cfg, "wbc_guest_firefox_proxy", True)),
         "hsts": bool(getattr(cfg, "wbc_guest_disable_hsts", True)),
         "tls": bool(getattr(cfg, "wbc_guest_relax_tls", True)),
     }
-    if not any(flags.values()):
-        return {"firefox_hardened": False, "reason": "all flags off"}
-    host = self.wbc.guest_gateway_for(pid)
-    port = self.wbc.host_port(pid)
-    # FF's no_proxies_on is a comma-separated list (NOT the WinINET ';' form).
-    no_proxy = (
-        self.wbc.proxy_bypass.replace(self.wbc.guest_gateway, host)
-        .replace("<local>", "localhost")
-        .replace(";", ", ")
-    )
-    flags_py = repr(flags)  # a Python dict literal the guest evals inline (True/False)
     # MITM root CA as single-line base64 DER, imported into FF's own NSS DB at
     # startup (enterprise_roots is flaky on FF52/XP). Empty when https MITM is off.
     ca_b64 = ""
@@ -5387,69 +5949,32 @@ def _wbc_apply_guest_firefox(self, instance_id: str, *, by: str = "?") -> dict:
         ca_b64 = ""
 
     def _fill(tpl: str) -> str:
-        return (
-            tpl.replace("__PROXY_HOST__", host)
-            .replace("__PROXY_PORT__", str(port))
-            .replace("__NO_PROXY__", no_proxy)
-            .replace("__CA_B64__", ca_b64)
-            .replace("__FLAGS_PY__", flags_py)
-        )
+        return tpl.replace("__CA_B64__", ca_b64).replace("__FLAGS_PY__", repr(flags))
 
-    out: dict = {
-        "os": self._base_os(inst),
-        "flags": flags,
-        "proxy": f"{host}:{port}",
-        "no_proxies_on": no_proxy,
-    }
+    out: dict = {"os": self._base_os(inst), "flags": flags}
     if self._is_windows(inst):
-        r = self.guest_call(instance_id, "python", code=_fill(_WIN_FF_HARDEN_PY), timeout=45)
-        out["result"] = r.get("result") or {}
-    else:
         r = self.guest_call(
-            instance_id, "run_shell", command=_fill(_LINUX_FF_HARDEN_SH), timeout=45
+            instance_id, "run_script", lang="python", code=_fill(_WIN_FF_HARDEN_PY), timeout=45
         )
-        out["result"] = r.get("result")
-    self._audit(by, "wbc_firefox_harden", instance_id, project=pid, flags=flags, proxy=out["proxy"])
+        out["result"] = r.kv or {}
+    else:
+        r = self.guest_call(instance_id, "run_shell", cmd=_fill(_LINUX_FF_HARDEN_SH), timeout=45)
+        out["result"] = r.kv
+    self._audit(by, "wbc_firefox_harden", instance_id, project=pid, flags=flags)
     return {"firefox_hardened": True, **out}
 
 
-# Fold the Firefox hardening into the proxy-apply flow: run the original, then add
-# the FF step (best-effort — never block the proxy apply on it). Append-only wrap.
-_orig_wbc_apply_guest_proxy = ResearchController.wbc_apply_guest_proxy
-
-# Thread-local, NOT a controller attribute: the whole apply→CA-install→harden chain
-# runs synchronously on one request thread, and concurrent applies to *different*
-# instances share the single controller — a shared flag would let thread B's CA
-# install mask thread A's pending harden.
-_wbc_ff_state = threading.local()
-
-
-def _wbc_apply_guest_proxy_with_firefox(
-    self, instance_id: str, *, by: str = "?", proxy_addr: str | None = None
-) -> dict:
-    _wbc_ff_state.harden_done = False  # re-entrancy guard for this apply
-    res = _orig_wbc_apply_guest_proxy(self, instance_id, by=by, proxy_addr=proxy_addr)
-    # The original may have already run FF harden via the (wrapped) CA-install leg.
-    # Only run it here if that didn't happen (e.g. https MITM off for the project).
-    if not getattr(_wbc_ff_state, "harden_done", False):
-        try:
-            res["firefox"] = self._wbc_apply_guest_firefox(instance_id, by=by)
-        except Exception as e:
-            res["firefox_error"] = str(e)
-    _wbc_ff_state.harden_done = False
-    return res
-
-
-# Fold into the CA-install path too, so installing the CA (which already touches
-# the FF AutoConfig for enterprise-roots) leaves HSTS off + the proxy wired.
+# Fold the Firefox step into the CA install (best-effort — never fail the CA install on it).
+# Mac OS X has no Firefox: Safari reads the System keychain the CA went into.
 _orig_wbc_install_guest_ca = ResearchController.wbc_install_guest_ca
 
 
 def _wbc_install_guest_ca_with_firefox(self, instance_id: str, *, by: str = "?") -> dict:
     res = _orig_wbc_install_guest_ca(self, instance_id, by=by)
+    if isinstance(self._guest_module(self.registry.get_instance(instance_id)), MacOSXModule):
+        return res
     try:
         res["firefox_harden"] = self._wbc_apply_guest_firefox(instance_id, by=by)
-        _wbc_ff_state.harden_done = True  # let the proxy-apply wrapper skip a 2nd run
     except Exception as e:
         res["firefox_harden_error"] = str(e)
     return res
@@ -5458,7 +5983,6 @@ def _wbc_install_guest_ca_with_firefox(self, instance_id: str, *, by: str = "?")
 # Dynamic method-patching (APPEND-ONLY design); mypy can't model class-attr rebinding,
 # so each install carries a targeted ignore.
 ResearchController._wbc_apply_guest_firefox = _wbc_apply_guest_firefox  # type: ignore[attr-defined]
-ResearchController.wbc_apply_guest_proxy = _wbc_apply_guest_proxy_with_firefox  # type: ignore[method-assign]
 ResearchController.wbc_install_guest_ca = _wbc_install_guest_ca_with_firefox  # type: ignore[method-assign]
 
 
@@ -5537,29 +6061,29 @@ def _wbc_runtime_refine_profile(self, instance_id: str, base_profile: str) -> tu
     try:
         r = self.guest_call(
             instance_id,
-            "reg_read",
+            "win.reg_read",
             key=r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion",
-            name="CSDVersion",
+            value="CSDVersion",
         )
-        csd = (r.get("result") or {}).get("raw") or ""
+        csd = (r.kv or {}).get("data") or ""
     except Exception as e:
         detail["csd_error"] = str(e)
     try:
         r = self.guest_call(
             instance_id,
-            "reg_read",
+            "win.reg_read",
             key=r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion",
-            name="CurrentBuildNumber",
+            value="CurrentBuildNumber",
         )
-        build = (r.get("result") or {}).get("raw") or ""
+        build = (r.kv or {}).get("data") or ""
     except Exception as e:
         detail["build_error"] = str(e)
     if not csd:
         # fall back to `ver` (e.g. "Microsoft Windows XP [Version 5.1.2600]") — note
         # `ver` alone does NOT carry the SP string, so this mostly confirms the build.
         try:
-            r = self.guest_call(instance_id, "run_shell", command="ver", timeout=15)
-            csd = (r.get("result") or {}).get("stdout") or ""
+            r = self.guest_call(instance_id, "run_shell", cmd="ver", timeout=15)
+            csd = (r.kv or {}).get("stdout") or ""
         except Exception as e:
             detail["ver_error"] = str(e)
     blob = (csd + " " + build).lower()
@@ -5603,9 +6127,9 @@ def _wbc_cert_profile(self, instance_id: str, *, probe: bool = True) -> dict:
 
 # Wrap the (already firefox-wrapped) CA install so it (a) resolves + applies the
 # per-OS cert profile to the project — so the proxy mints leaves the guest can
-# validate — and (b) installs the SHA-1 root too (the SHA-256 one is installed by
-# the inner path). Installing both roots is harmless (research/30 §6) and means the
-# guest trusts whichever hash the proxy ends up minting.
+# validate. The inner Windows path (_install_ca_windows) installs both roots, before the
+# audit and with exit codes checked. Installing both is harmless (research/30 §6) and means
+# the guest trusts whichever hash the proxy ends up minting.
 _orig_wbc_install_guest_ca_pre_profile = ResearchController.wbc_install_guest_ca
 
 
@@ -5619,31 +6143,9 @@ def _wbc_install_guest_ca_with_profile(self, instance_id: str, *, by: str = "?")
         self.wbc.set_cert_profile(pid, prof["profile"])
     except Exception as e:
         prof = {"error": str(e)}
-    # 2) the inner (firefox-wrapped) install: SHA-256 CA into LOCAL_MACHINE\ROOT + FF.
+    # 2) the inner (firefox-wrapped) install: both roots into LOCAL_MACHINE\ROOT + FF.
     res = _orig_wbc_install_guest_ca_pre_profile(self, instance_id, by=by)
     res["cert_profile"] = prof
-    # 3) also install the SHA-1 root (harmless; the guest then trusts both hashes).
-    #    For a pre-SHA-2 guest this is the ONLY root it can validate.
-    if self._is_windows(inst):
-        try:
-            import base64 as _b64
-            import ssl as _ssl
-
-            sha1_pem = self.wbc.ca_cert_pem(pid, "sha1")
-            if sha1_pem:
-                der = _ssl.PEM_cert_to_DER_cert(sha1_pem.decode("ascii", "replace"))
-                self.guest_call(
-                    instance_id,
-                    "write_file",
-                    path=r"C:\rvmc\wbc-ca-sha1.crt",
-                    content=_b64.b64encode(sha1_pem).decode(),
-                    base64=True,
-                )
-                script = _WIN_CA_INSTALL_PY.replace("__DER_B64__", _b64.b64encode(der).decode())
-                r = self.guest_call(instance_id, "python", code=script, timeout=40)
-                res["root_store_sha1"] = r.get("result") or {}
-        except Exception as e:
-            res["root_store_sha1_error"] = str(e)
     return res
 
 

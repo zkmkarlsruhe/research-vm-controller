@@ -7,7 +7,7 @@ Docker 29's API, so we stamp a per-project dynamic file instead). Authentik per-
 forward-auth + OWUI tool-server registration are layered on top later; this module owns
 the container + route + plugin-dir lifecycle.
 
-Runs in the controller (host systemd) which has docker (via `sudo -n docker`) + owns the
+Runs in the controller (host systemd) which has docker (service user in the docker group) + owns the
 state dir. `docker compose -p project_<pid>` per project; teardown keeps the plugin dir
 (the deliverable) unless explicitly purged.
 """
@@ -15,8 +15,11 @@ state dir. `docker compose -p project_<pid>` per project; teardown keeps the plu
 from __future__ import annotations
 
 import json
+import os
 import shlex
+import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 # Per-project network isolation (cross-project containment fix).
@@ -109,6 +112,8 @@ echo "vmctl: AI setup done."
 
 # Continue.dev config (research/28 §4). chat/agent -> OWUI /api (per-user key, real
 # identity to MCP); autocomplete -> LiteLLM /v1 (fast coder model); MCP -> /mcp/<pid>.
+# Continue ignores MCP server `instructions`, so the prompt-injection rule rides as a Continue
+# rule (appended to every chat/agent system prompt); JSON-quoted = a valid YAML scalar.
 _CONTINUE_YAML = """\
 name: vmctl-project-{pid}
 version: 0.0.1
@@ -133,6 +138,10 @@ mcpServers:
     requestOptions:
       headers:
         Authorization: "Bearer {mcp_token}"
+rules:
+  - name: vmctl-untrusted-guest-content
+    alwaysApply: true
+    rule: {untrusted_rule}
 """
 
 # Traefik file-provider route: path-based, strips the prefix (code-server reads
@@ -166,11 +175,48 @@ http:
           - url: "http://code-project_{pid}:8080"
 """
 
+
+def _scope_prefix() -> list[str]:
+    """``systemd-run --user --scope`` when rvmc runs as a systemd --user service, else []."""
+    under_user_unit = os.environ.get("INVOCATION_ID") and os.environ.get("XDG_RUNTIME_DIR")
+    if under_user_unit and shutil.which("systemd-run") and shutil.which("flock"):
+        return ["systemd-run", "--user", "--scope", "--quiet", "--collect"]
+    return []
+
+
+def run_compose(
+    argv: list[str], project_dir: Path, *, timeout: float
+) -> subprocess.CompletedProcess:
+    """Run a ``docker compose`` call so an rvmc restart does not cut it.
+
+    A child of rvmc lives in rvmc.service's cgroup and dies with it: an autodeploy restart
+    during ``wbc/enable`` killed ``compose up`` half-way (2026-10-16 lab host, ok:false, no
+    containers). Under systemd the call runs in its own transient scope, so stopping rvmc
+    leaves it running. Its output goes to files, not pipes: a pipe whose reader (the old rvmc)
+    is gone kills compose on its next write. ``flock`` on the project dir serializes it with
+    the next rvmc's converge of the same project (shared by the spawner and the wbc, which
+    share the compose project); the lock fd is inherited by compose and held until it exits,
+    also when the timeout kills flock itself."""
+    scope = _scope_prefix()
+    if not scope:  # tests, dev shell: no service cgroup to outlive
+        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+    project_dir.mkdir(parents=True, exist_ok=True)
+    lock = project_dir / ".compose.lock"
+    with tempfile.TemporaryFile("w+") as out, tempfile.TemporaryFile("w+") as err:
+        r = subprocess.run(
+            [*scope, "flock", str(lock), *argv], stdout=out, stderr=err, text=True, timeout=timeout
+        )
+        out.seek(0)
+        err.seek(0)
+        return subprocess.CompletedProcess(argv, r.returncode, out.read(), err.read())
+
+
 # One-time embedded-outpost forward-auth middleware + the /outpost.goauthentik.io/
 # route (the redirect/callback handshake must reach the outpost). Written once into
 # deploy/traefik/dynamic/authentik-fa.yml; every per-project route references
 # `authentik@file`. (research 07 §2.1)
 from .authentik import AUTH_RESPONSE_HEADERS as _AK_HEADERS  # noqa: E402
+from .capabilities import UNTRUSTED_CONTENT_RULE  # noqa: E402
 from .mcp_token import project_mcp_token  # noqa: E402
 
 _FA_FILE = "authentik-fa.yml"
@@ -331,18 +377,10 @@ class Spawner:
         return self.work / f"project_{pid}" / "compose.yml"
 
     def _compose(self, pid: str, *args: str) -> subprocess.CompletedProcess:
-        return subprocess.run(
-            [
-                *self.docker,
-                "compose",
-                "-f",
-                str(self._compose_file(pid)),
-                "-p",
-                f"project_{pid}",
-                *args,
-            ],
-            capture_output=True,
-            text=True,
+        cf = self._compose_file(pid)
+        return run_compose(
+            [*self.docker, "compose", "-f", str(cf), "-p", f"project_{pid}", *args],
+            cf.parent,
             timeout=300,
         )
 
@@ -409,6 +447,7 @@ class Spawner:
             # Per-project bearer (HMAC of the shared secret + pid) — NOT the raw shared
             # mcp_token, so reading project A's config can't be replayed against /mcp/<B>.
             mcp_token=project_mcp_token(getattr(self.cfg, "mcp_token", "") or "", pid),
+            untrusted_rule=json.dumps(UNTRUSTED_CONTENT_RULE),
         )
         (cfgd / "continue.yaml").write_text(cont)
 

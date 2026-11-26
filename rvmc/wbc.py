@@ -2,7 +2,7 @@
 
 A legacy artwork's browser reaches dead/Wayback-only URLs by pointing its HTTP(S)
 proxy at a per-project caching proxy that serves archived web content. We reuse
-marc's self-hosted ``wayback-cache-proxy`` (``/x/coding/01-zkm/wayback-cache-proxy``):
+the self-hosted ``wayback-cache-proxy``:
 a small forward-proxy container backed by redis, plus a per-project **pywb** sidecar
 that serves the project's own WARC files. Same lifecycle as the code-server spawner —
 render a compose fragment, ``docker compose -p project_<pid> up``, write a Traefik
@@ -37,8 +37,11 @@ OFF by default. Enabling persists per-project config in ``state/wbc.json``.
 
 from __future__ import annotations
 
+import base64
 import ipaddress
 import json
+import os
+import secrets
 import shlex
 import socket
 import subprocess
@@ -46,6 +49,7 @@ import threading
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
+from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
@@ -85,6 +89,10 @@ services:
   wbc:
     image: {image}
     container_name: wbc-project_{pid}
+    # Run as the controller user: the proxy writes ca.crt/ca.key into /certs (a dir under the
+    # project's drive) and as root those files block delete_project(purge=True). It binds only
+    # {port} (>1024) and writes nothing else, so it needs no root.
+    user: "{uid}:{gid}"
     environment:
       PROXY_HOST: "0.0.0.0"
       PROXY_PORT: "{port}"
@@ -173,6 +181,9 @@ https:
   leaf_hash: "{leaf_hash}"
   cipher_profile: "{cipher_profile}"
   tls_min: "{tls_min}"
+  # The project default above; the transparent TLS door (dialing from the project gateway)
+  # names each guest's own profile per CONNECT (X-WBC-Cert-Profile). Only it is trusted.
+  profile_hint_trusted: ["127.0.0.0/8", "::1", "{gateway}"]
 cache:
   redis_url: "redis://wbc-redis-project_{pid}:6379/0"
 transform:
@@ -184,7 +195,7 @@ throttle:
   default_speed: "{speed}"
   allow_user_override: {speed_override}
 header_bar:
-  enabled: true
+  enabled: {header_bar}
   position: "top"
   custom_text: "project {pid}"
   show_speed_selector: {speed_override}
@@ -192,7 +203,7 @@ access:
   mode: "{access_mode}"
 admin:
   enabled: true
-  password: ""
+  password: "{admin_password}"
 crawler:
   concurrency: 3
   max_urls: 10000
@@ -297,7 +308,7 @@ def _reject_ssrf_seed(url: str) -> None:
 class WbcProxy:
     """Per-project wayback-cache-proxy lifecycle (mirror of spawner.Spawner)."""
 
-    def __init__(self, config) -> None:
+    def __init__(self, config, nets=None) -> None:
         self.cfg = config
         self.work = Path(config.spawner_work_dir or (Path(config.state_dir) / "projects"))
         self.dyn = Path(config.traefik_dynamic_dir)
@@ -315,9 +326,17 @@ class WbcProxy:
         # so each project's proxy publishes + is reached on ITS OWN gateway. Unset => the
         # single shared virbr0 gateway above (legacy shared-net behaviour).
         self.gateway_for: Callable[[str], str] | None = None
+        # Per-project nets on: the gateway is DERIVED here (project-net gateway) even without the
+        # controller hook, and up() creates the net before publishing on it. A standalone
+        # WbcProxy therefore never publishes on virbr0 for an isolated project. The controller
+        # passes its own manager so both share one in-memory pid->index registry.
+        self.nets = None
+        if getattr(config, "per_project_net", False):
+            from .libvirt_net import LibvirtNetManager
+
+            self.nets = nets if nets is not None else LibvirtNetManager(config)
         self.host_port_base = int(getattr(config, "wbc_host_port_base", 28800))
         self.host_port_span = int(getattr(config, "wbc_host_port_span", 1000))
-        self.proxy_bypass = str(getattr(config, "wbc_proxy_bypass", "localhost;127.0.0.1;<local>"))
         self.docker = shlex.split(config.docker_cmd)
         self.state_dir = Path(config.state_dir)
         self.state_file = self.state_dir / "wbc.json"
@@ -376,20 +395,13 @@ class WbcProxy:
             "speed_user_override": bool(self.cfg.wbc_speed_user_override),
             "access_mode": self.cfg.wbc_access_mode,
             "live_fallback": True,
-            # stack-wide default for "auto-config the guest's browser proxy"; new
-            # projects inherit it into their per-project "auto_proxy" flag.
-            "auto_proxy": bool(getattr(self.cfg, "wbc_auto_proxy", True)),
             # stack-wide default for HTTPS MITM (terminate TLS with our trusted CA).
             "https": bool(getattr(self.cfg, "wbc_https", True)),
-            # stack-wide default for the transparent raw-socket :80 intercept (period
-            # clients — Director net Xtras / Flash / Java — that ignore the guest proxy).
-            "transparent": bool(getattr(self.cfg, "wbc_transparent", False)),
         }
         g = {**seed, **self._load_global()}
         g["auto_enable"] = bool(g.get("auto_enable"))
-        g["auto_proxy"] = bool(g.get("auto_proxy", True))
+        g.pop("auto_proxy", None)  # guest-proxy era knob, gone with the host intercept
         g["https"] = bool(g.get("https", True))
-        g["transparent"] = bool(g.get("transparent", False))
         g["speed"] = _norm_speed(g.get("speed"))
         if g.get("access_mode") not in ("open", "allowlist"):
             g["access_mode"] = "open"
@@ -404,9 +416,7 @@ class WbcProxy:
         speed_user_override: bool | None = None,
         access_mode: str | None = None,
         live_fallback: bool | None = None,
-        auto_proxy: bool | None = None,
         https: bool | None = None,
-        transparent: bool | None = None,
     ) -> dict:
         """Update the stack-wide auto-enable flag + inherited defaults (admin)."""
         # Hold the lock across the WHOLE load-modify-write, not just the write: otherwise two
@@ -416,12 +426,8 @@ class WbcProxy:
             g = self.get_global()
             if auto_enable is not None:
                 g["auto_enable"] = bool(auto_enable)
-            if auto_proxy is not None:
-                g["auto_proxy"] = bool(auto_proxy)
             if https is not None:
                 g["https"] = bool(https)
-            if transparent is not None:
-                g["transparent"] = bool(transparent)
             if target_date is not None:
                 td = "".join(ch for ch in target_date if ch.isdigit())[:8]
                 if len(td) != 8:
@@ -460,16 +466,12 @@ class WbcProxy:
             # Opt-in: follow archive redirects server-side for period clients that can't
             # (Director projector / IE4). Default off; browsers get the proper 302.
             "follow_redirects": bool(g.get("follow_redirects", False)),
-            # per-project opt-out for auto-configuring the guest browser proxy when a
-            # VM starts in this (wbc-enabled) project. Inherits the stack-wide default.
-            "auto_proxy": bool(g.get("auto_proxy", True)),
-            # Transparent raw-socket :80 intercept for period clients that ignore the
-            # WinINET proxy (Director net Xtras / Flash / Java). Opt-in; inherits the
-            # stack-wide default. The controller installs the per-guest DNAT on apply.
-            "transparent": bool(g.get("transparent", False)),
+            # The injected top bar adds markup (and an <a>) to every page. Works that parse
+            # the page themselves (a Director work that counts links) need the bytes as archived: off.
+            "header_bar": bool(g.get("header_bar", True)),
             # HTTPS MITM: terminate TLS at the proxy (needs the guest to trust our CA).
-            # On when set; the controller installs the CA into the guest when it applies
-            # the proxy. Inherits the stack-wide default.
+            # On when set; the controller installs the CA into the guest when it starts.
+            # Inherits the stack-wide default.
             "https": bool(g.get("https", True)),
             # Per-guest-OS cert profile (research/30): which leaf hash / cipher floor
             # the proxy mints for THIS project's guests. Default conservative (SHA-1,
@@ -482,6 +484,7 @@ class WbcProxy:
         """Per-project wbc config (question 2/3 state), merged over defaults so a
         bare/old state file still returns a complete, UI-ready object."""
         cfg = {**self._defaults(), **self._load_state().get(pid, {})}
+        cfg.pop("auto_proxy", None)  # guest-proxy era knob, gone with the host intercept
         cfg["warcs"] = sorted(cfg.get("warcs", []), key=lambda w: w.get("order", 0))
         return cfg
 
@@ -492,6 +495,22 @@ class WbcProxy:
             state = self._load_state()
             state[pid] = cfg
             self._save_state(state)
+
+    def forget(self, pid: str) -> None:
+        """Drop the project's entry from wbc.json (project delete). WARCs/CA in the drive stay."""
+        with self._state_lock:
+            state = self._load_state()
+            if state.pop(pid, None) is not None:
+                self._save_state(state)
+
+    def prune(self, keep: set[str]) -> list[str]:
+        """Drop wbc.json entries whose project is not in ``keep``; returns the dropped pids."""
+        with self._state_lock:
+            state = self._load_state()
+            gone = sorted(set(state) - keep)
+            if gone:
+                self._save_state({k: v for k, v in state.items() if k in keep})
+            return gone
 
     def is_enabled(self, pid: str) -> bool:
         return bool(self.get_config(pid).get("enabled"))
@@ -506,19 +525,14 @@ class WbcProxy:
         access_mode: str | None = None,
         live_fallback: bool | None = None,
         follow_redirects: bool | None = None,
-        auto_proxy: bool | None = None,
+        header_bar: bool | None = None,
         https: bool | None = None,
-        transparent: bool | None = None,
     ) -> dict:
         """Update the knobs (question 2/3). If the stack is up, re-render config.yaml
         and signal the proxy to live-reload (no restart). Returns the new config."""
         cfg = self.get_config(pid)
-        if auto_proxy is not None:
-            cfg["auto_proxy"] = bool(auto_proxy)
         if https is not None:
             cfg["https"] = bool(https)
-        if transparent is not None:
-            cfg["transparent"] = bool(transparent)
         if target_date is not None:
             td = "".join(ch for ch in target_date if ch.isdigit())[:8]
             if len(td) != 8:
@@ -536,6 +550,8 @@ class WbcProxy:
             cfg["live_fallback"] = bool(live_fallback)
         if follow_redirects is not None:
             cfg["follow_redirects"] = bool(follow_redirects)
+        if header_bar is not None:
+            cfg["header_bar"] = bool(header_bar)
         self._put_config(pid, cfg)
         # Re-render unconditionally: a PLUGIN-ONLY artwork (gateway for its own backend, archiving
         # off) still runs the proxy, so gating on `enabled` left its config.yaml frozen at the
@@ -611,20 +627,39 @@ class WbcProxy:
         return self.get_config(pid)["warcs"]
 
     def add_warc(
-        self, pid: str, filename: str, data: bytes, by: str, *, source: str = "upload"
+        self,
+        pid: str,
+        filename: str,
+        fileobj,
+        by: str,
+        *,
+        source: str = "upload",
+        max_bytes: int = 0,
     ) -> dict:
+        """Stream the WARC to disk (never fully buffered); ``max_bytes`` > 0 caps it and
+        deletes the partial file when exceeded."""
         import uuid
 
         if not (filename or "").lower().endswith((".warc", ".warc.gz", ".arc", ".arc.gz")):
             raise ValueError("expected a .warc / .warc.gz file")
         wid = uuid.uuid4().hex[:12]
         path = self._warc_dir(pid) / f"{wid}.warc.gz"
-        path.write_bytes(data)
+        size = 0
+        try:
+            with path.open("wb") as out:
+                while chunk := fileobj.read(1024 * 1024):
+                    size += len(chunk)
+                    if max_bytes and size > max_bytes:
+                        raise ValueError(f"warc exceeds the max size ({max_bytes} bytes)")
+                    out.write(chunk)
+        except Exception:
+            path.unlink(missing_ok=True)
+            raise
         cfg = self.get_config(pid)
         rec = Warc(
             id=wid,
             name=sanitize_filename(filename),
-            size=len(data),
+            size=size,
             captured_date=_derive_captured_date(path),
             order=len(cfg["warcs"]),
             uploaded_at=datetime.now().isoformat(timespec="seconds"),
@@ -680,10 +715,35 @@ class WbcProxy:
     def _config_file(self, pid: str) -> Path:
         return self.archive_dir(pid) / "config.yaml"
 
+    def _admin_password_file(self, pid: str) -> Path:
+        return self.archive_dir(pid) / "admin-password"
+
+    def _admin_password(self, pid: str) -> str:
+        """Per-project secret for the proxy's own ``/_admin/`` surface, minted once.
+
+        The proxy publishes ``/_admin/cache/delete``, ``/crawl/recrawl`` and friends on the SAME
+        port the guest is pointed at, and an empty password means "no auth required" upstream —
+        so any guest could wipe or re-crawl its project's curated archive, which is conservation
+        work, not a cache. Docker publishes that port by DNAT, so the host INPUT policy never
+        sees it and cannot be the containment either.
+
+        Persisted beside the CA so a restart keeps driving the same proxy; 0600, since anyone
+        who can read it can clear the archive.
+        """
+        f = self._admin_password_file(pid)
+        if f.is_file():
+            return f.read_text().strip()
+        secret = secrets.token_urlsafe(24)
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(secret)
+        with suppress(OSError):
+            f.chmod(0o600)
+        return secret
+
     def _route_file(self, pid: str) -> Path:
         return self.dyn / f"project_{pid}_wbc.yml"
 
-    def _plugin_backends(self, pid: str) -> list[tuple[str, str]]:
+    def _plugin_backends(self, pid: str, *, own_only: bool = False) -> list[tuple[str, str]]:
         """(hostname, base_url) for every backend-shim plugin available to this project — its OWN
         workspace (spawner.plugins_dir(pid)) plus the global registry dir (config.plugins_dir). Read
         straight from manifest.yaml so it works whether or not the plugin is loaded. These become the
@@ -696,7 +756,7 @@ class WbcProxy:
         dirs: list[Path] = []
         with contextlib.suppress(Exception):
             dirs.append(self._spawner().plugins_dir(pid))
-        gd = getattr(self.cfg, "plugins_dir", None)
+        gd = None if own_only else getattr(self.cfg, "plugins_dir", None)
         if gd:
             dirs.append(Path(gd))
         seen: set[str] = set()
@@ -765,31 +825,28 @@ class WbcProxy:
                 speed=cfg["speed"],
                 speed_override="true" if cfg["speed_user_override"] else "false",
                 follow_redirects="true" if cfg.get("follow_redirects") else "false",
+                header_bar="true" if cfg.get("header_bar", True) else "false",
                 access_mode=cfg["access_mode"],
                 https_enabled="true" if cfg.get("https", True) else "false",
                 leaf_hash=leaf_hash,
                 cipher_profile=cipher_profile,
                 tls_min=tls_min,
+                gateway=self.guest_gateway_for(pid),
                 chain=self._render_chain(cfg),
+                admin_password=self._admin_password(pid),
             )
         )
         return path
 
     # --- docker / proxy plumbing -----------------------------------------
-    def _compose(self, pid: str, *args: str) -> subprocess.CompletedProcess:
-        return subprocess.run(
-            [
-                *self.docker,
-                "compose",
-                "-f",
-                str(self._compose_file(pid)),
-                "-p",
-                f"project_{pid}",
-                *args,
-            ],
-            capture_output=True,
-            text=True,
-            timeout=300,
+    def _compose(self, pid: str, *args: str, timeout: float = 300) -> subprocess.CompletedProcess:
+        from .spawner import run_compose
+
+        cf = self._compose_file(pid)
+        return run_compose(
+            [*self.docker, "compose", "-f", str(cf), "-p", f"project_{pid}", *args],
+            cf.parent,
+            timeout=timeout,
         )
 
     def proxy_addr(self, pid: str) -> str:
@@ -821,6 +878,8 @@ class WbcProxy:
         the single shared virbr0 gateway."""
         if self.gateway_for is not None:
             return self.gateway_for(pid)
+        if self.nets is not None:
+            return str(self.nets.project_net(pid).gateway)
         return self.guest_gateway
 
     def guest_proxy_addr(self, pid: str) -> str:
@@ -837,6 +896,8 @@ class WbcProxy:
         data = urllib.parse.urlencode(form or {}).encode()
         try:
             req = urllib.request.Request(url, data=data, method="POST")
+            token = base64.b64encode(f"admin:{self._admin_password(pid)}".encode()).decode()
+            req.add_header("Authorization", f"Basic {token}")
             with urllib.request.urlopen(req, timeout=10):
                 return True
         except Exception:
@@ -934,8 +995,11 @@ class WbcProxy:
 
     # --- lifecycle --------------------------------------------------------
     def _has_plugin_backends(self, pid: str) -> bool:
-        """The project has at least one backend-shim plugin (a network host to route to a plugin)."""
-        return bool(self._plugin_backends(pid))
+        """The project has at least one backend-shim plugin of its OWN (in its workspace). Global
+        registry shims do not count: they are visible to every project, so counting them made every
+        project "need" a gateway and auto_proxy baked the proxy into guests of wbc-off projects
+        (golden rebake 2026-10-15). They still join the chain once the gateway runs."""
+        return bool(self._plugin_backends(pid, own_only=True))
 
     def gateway_needed(self, pid: str) -> bool:
         """The guest gateway (wbc proxy) must run for this project — either a backend-shim PLUGIN is
@@ -953,6 +1017,8 @@ class WbcProxy:
                 pid=pid,
                 image=self.image,
                 redis_image=self.redis_image,
+                uid=os.getuid(),
+                gid=os.getgid(),
                 port=self.port,
                 depends=depends,
                 cfg_host=cfg_path.resolve(),
@@ -973,21 +1039,84 @@ class WbcProxy:
         parts.append(_COMPOSE_TAIL.format(pid=pid, net=self._spawner().project_net(pid)))
         return "".join(parts)
 
+    # --- in-flight marker: an up/down an rvmc restart cut short --------------
+    def _inflight_file(self, pid: str) -> Path:
+        return self._compose_file(pid).parent / "wbc.inflight"
+
+    @contextmanager
+    def _in_flight(self, pid: str, *, purge: bool = False):
+        """Mark the project's gateway as converging for the duration of an up/down. The marker
+        outlives the call only when rvmc dies inside it; ``resume_inflight`` finishes those.
+        It carries a down's purge intent, so a resumed down still drops the redis volume."""
+        f = self._inflight_file(pid)
+        mark = {"at": datetime.now().isoformat(timespec="seconds"), "purge": purge}
+        with suppress(FileNotFoundError):  # no project dir: nothing was ever up
+            f.write_text(json.dumps(mark))
+        try:
+            yield
+        finally:
+            f.unlink(missing_ok=True)
+
+    def resume_inflight(self) -> list[dict]:
+        """rvmc start: converge every project whose up/down a restart cut (marker left) to its
+        persisted intent: up if the gateway is needed (archiving on or a plugin), else down.
+        The compose call of the old rvmc runs on in its own scope; the project lock makes this
+        converge wait for it. Per-project best-effort."""
+        out: list[dict] = []
+        for f in sorted(self.work.glob("project_*/wbc.inflight")):
+            pid = f.parent.name.removeprefix("project_")
+            action = "up" if self.gateway_needed(pid) else "down"
+            try:
+                mark = json.loads(f.read_text())
+            except (OSError, ValueError):  # pre-JSON marker (bare timestamp): no purge recorded
+                mark = {}
+            purge = isinstance(mark, dict) and mark.get("purge") is True
+            try:
+                r = self.up(pid) if action == "up" else self.down(pid, purge=purge)
+                rec = {"pid": pid, "converge": action, "ok": bool(r.get("ok"))}
+                if action == "down" and purge:
+                    rec["purged"] = True
+                if not rec["ok"]:
+                    rec["error"] = r.get("error") or r.get("log") or "converge failed"
+            except Exception as e:
+                rec = {"pid": pid, "converge": action, "ok": False, "error": str(e)}
+            out.append(rec)
+        return out
+
     def up(self, pid: str) -> dict:
+        """:meth:`_up` under the in-flight marker."""
+        self._compose_file(pid).parent.mkdir(parents=True, exist_ok=True)
+        with self._in_flight(pid):
+            return self._up(pid)
+
+    def _up(self, pid: str) -> dict:
         """Converge the gateway to the CURRENT config: render config.yaml (chain = plugins first, +
         the archive backends iff archiving) + compose (proxy+redis, +pywb iff archiving), bring it up,
         write the route. Does NOT change the archiving flag — use enable_archiving/disable_archiving
         for that, or ensure_gateway to bring the gateway up for a plugin. Idempotent."""
         cfg = self.get_config(pid)
+        # The proxy is published on the project gateway: that IP exists only once the project's
+        # libvirt net is up. Before a project's first VM start it is not, and `compose up` fails
+        # to bind (2026-10-16: wbc enable on a fresh project). Create/start the net first; a
+        # legacy shared-net project resolves to virbr0 and needs nothing.
+        if self.nets is not None and self.guest_gateway_for(pid) != self.guest_gateway:
+            try:
+                self.nets.ensure(pid)
+            except Exception as e:
+                return {"ok": False, "gateway": False, "error": f"project net: {e}"}
         cfg_path = self._render_config(pid, cfg)
         cf = self._compose_file(pid)
         cf.parent.mkdir(parents=True, exist_ok=True)
         cf.write_text(self._render_compose(pid, cfg, cfg_path))
+        # A proxy container that is not running (a restart loop after a failed bind, detached
+        # from its net) is not repaired by a plain `up -d`, which sees an unchanged config and
+        # leaves it as is: recreate it.
+        recreate = [] if self.proxy_running(pid) else ["--force-recreate"]
         # NB: NO --remove-orphans. wbc shares the compose project name (project_<pid>) with the
         # code-server, which the spawner brings up from a DIFFERENT compose file (service `code`).
         # --remove-orphans reaps every container in the project not in THIS file → it would delete
         # the running code-server. The spawner's own up() omits it for the same reason.
-        r = self._compose(pid, "up", "-d")
+        r = self._compose(pid, "up", "-d", *recreate)
         # Per-project isolation: wbc shares the project's private net (proj_<pid>) with
         # its code-server. Ensure Traefik is attached so /project_<pid>/wbc/ still routes
         # (no-op if the spawner already attached it for the code-server).
@@ -1029,9 +1158,45 @@ class WbcProxy:
         return self.up(pid)
 
     def down(self, pid: str, *, purge: bool = False) -> dict:
+        """:meth:`_down` under the in-flight marker."""
+        with self._in_flight(pid, purge=purge):
+            return self._down(pid, purge=purge)
+
+    def _down(self, pid: str, *, purge: bool = False) -> dict:
         """Disable: stop+remove the stack (and the redis cache volume on purge),
-        delete the route, clear the enabled flag. WARC files on disk are kept."""
-        self._compose(pid, "down", *(["-v"] if purge else []))
+        delete the route, clear the enabled flag. WARC files on disk are kept.
+
+        ``compose down`` can exit non-zero while containers survive (2026-10-15: a Mac OS 9 project's redis
+        kept running after an ``ok``) or hang: 2026-10-16 the daemon wedged on the force-kill of
+        pywb (it ignores SIGTERM as PID 1) and ``down`` ran into the 300 s timeout, leaving the
+        exited container, the net and the route. So: a short stop timeout and a bounded
+        ``down``, then ``docker rm -f`` whatever wbc container is left, then verify with
+        ``docker ps``; any wbc container left = ``ok: False`` and the route/net stay so a retry
+        can finish."""
+        try:
+            r = self._compose(pid, "down", "-t", "5", *(["-v"] if purge else []), timeout=60)
+            log = (r.stderr or r.stdout).strip()[-400:]
+        except subprocess.TimeoutExpired:
+            log = "compose down timed out after 60 s"
+        left = [n for n in self._containers_left(pid) if not n.startswith("<")]
+        if left:
+            subprocess.run(
+                [*self.docker, "rm", "-f", *left], capture_output=True, text=True, timeout=60
+            )
+        left = self._containers_left(pid)
+        if left:
+            return {
+                "ok": False,
+                "error": f"containers left after compose down + rm -f: {', '.join(left)}",
+                "log": log,
+            }
+        if purge:  # compose down -v did not get that far if it hung; -f: absent is fine
+            subprocess.run(
+                [*self.docker, "volume", "rm", "-f", f"project_{pid}_wbc_{pid}_redis"],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
         # Detach Traefik + GC the net only if the code-server fragment isn't still on the
         # shared project net (the spawner's helper checks remaining members first).
         self._spawner()._teardown_net(pid)
@@ -1042,6 +1207,93 @@ class WbcProxy:
         cfg["enabled"] = False
         self._put_config(pid, cfg)
         return {"ok": True, "enabled": False, "purged": purge}
+
+    def proxy_running(self, pid: str) -> bool:
+        """The proxy container runs, is not in a restart loop, and is attached to a network.
+        False when it is absent or docker cannot be asked."""
+        try:
+            r = subprocess.run(
+                [
+                    *self.docker,
+                    "inspect",
+                    "-f",
+                    "{{.State.Status}} {{.State.Restarting}} {{len .NetworkSettings.Networks}}",
+                    f"wbc-project_{pid}",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        except Exception:
+            return False
+        if r.returncode != 0:
+            return False
+        status, restarting, nets = [*r.stdout.split(), "", "", "0"][:3]
+        return status == "running" and restarting == "false" and nets.isdigit() and int(nets) > 0
+
+    def proxy_image(self, pid: str) -> str | None:
+        """The image reference the proxy container was created from (``.Config.Image``, the
+        compose ``image:`` string incl. ``@sha256:`` digest). None when docker cannot say."""
+        try:
+            r = subprocess.run(
+                [*self.docker, "inspect", "-f", "{{.Config.Image}}", f"wbc-project_{pid}"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        except Exception:
+            return None
+        if r.returncode != 0:
+            return None
+        return r.stdout.strip() or None
+
+    def reconcile_images(self, pids: list[str]) -> list[dict]:
+        """Recreate every RUNNING proxy whose image is not the configured ``wbc_image`` pin, so a
+        pin bump (Renovate + autodeploy) reaches stacks that run across the rvmc restart. The pin
+        carries the digest, so a same-tag rebuild differs too. ``up`` re-renders the compose and
+        ``up -d`` recreates only changed services (redis/pywb stay). Stopped stacks are left
+        alone. Per-project best-effort: one failure does not stop the rest."""
+        out: list[dict] = []
+        for pid in pids:
+            try:
+                if not self.proxy_running(pid):
+                    continue
+                old = self.proxy_image(pid)
+                if old == self.image:
+                    continue
+                r = self.up(pid)
+                now = self.proxy_image(pid)
+                ok = bool(r.get("ok")) and now == self.image and self.proxy_running(pid)
+                rec = {"pid": pid, "ok": ok, "old": old, "new": self.image}
+                if not ok:
+                    rec["error"] = r.get("error") or r.get("log") or f"image after up: {now}"
+                out.append(rec)
+            except Exception as e:
+                out.append(
+                    {"pid": pid, "ok": False, "old": None, "new": self.image, "error": str(e)}
+                )
+        return out
+
+    def _containers_left(self, pid: str) -> list[str]:
+        """Names of this project's wbc containers in ANY state (the code-server shares the
+        compose project name, so match the wbc container names, not the compose label)."""
+        r = subprocess.run(
+            [
+                *self.docker,
+                "ps",
+                "-a",
+                "--filter",
+                f"name=^wbc-(redis-|pywb-)?project_{pid}$",
+                "--format",
+                "{{.Names}}",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        if r.returncode != 0:
+            return [f"<docker ps failed: {(r.stderr or '').strip()[-200:]}>"]
+        return r.stdout.split()
 
     def enable_all(self, pids: list[str]) -> list[dict]:
         """Backfill: enable the wbc for every given project (each its own instance).
@@ -1082,9 +1334,7 @@ class WbcProxy:
             # guest can't resolve/reach — fixed here).
             "proxy": self.guest_proxy_addr(pid),
             "stack_proxy": self.proxy_addr(pid),
-            "auto_proxy": bool(cfg.get("auto_proxy", True)),
             "https": bool(cfg.get("https", True)),
-            "transparent": bool(cfg.get("transparent", False)),
             "ca_present": self.ca_cert_path(pid).exists(),
             "target_date": cfg["target_date"],
             "speed": cfg["speed"],

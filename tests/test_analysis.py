@@ -33,6 +33,13 @@ class _StubCtl:
             bases=[
                 BaseImage(id="winxp-sp3-ie6", name="XP", path="x.qcow2", os="windows-xp"),
                 BaseImage(id="win7", name="7", path="y.qcow2", os="windows-7"),
+                BaseImage(
+                    id="win98",
+                    name="98",
+                    path="z.qcow2",
+                    os="windows-98",
+                    os_aliases=["windows-9x"],
+                ),
             ]
         )
 
@@ -92,6 +99,10 @@ def test_status_is_drive_first_and_mirrors_suggestion(tmp_path):
 
     out = svc.status("aw1")
     assert out["status"] == "done" and out["report_ready"] is True
+    assert out["pdf_ready"] is False  # the PDF follows the record
+    assert out["pdf_pending"] is False  # ...but autopsy does not say one is coming
+    (d.analysis_dir / "report.pdf").write_bytes(b"%PDF-1.7")
+    assert svc.status("aw1")["pdf_ready"] is True
     assert out["base_suggestion"] == "windows-xp"
     assert out["catalog_matches"] == ["winxp-sp3-ie6"]
     assert d.load().analysis.base_suggestion == "windows-xp"
@@ -279,3 +290,62 @@ def test_report_unreadable_raises_loud(tmp_path):
         raise AssertionError("expected KeyError")
     except KeyError as e:
         assert "unreadable" in str(e)
+
+
+@pytest.mark.parametrize(
+    ("pick", "matches", "note"),
+    [
+        ("windows-9x", ["win98"], None),
+        ("windows-98", ["win98"], None),
+        ("dosbox", [], "no base in the catalog runs 'dosbox'"),
+    ],
+)
+def test_catalog_matches_read_os_aliases_and_say_when_none_fits(tmp_path, pick, matches, note):
+    ctl, svc = _service(tmp_path, lambda r: httpx.Response(404))
+    adir = _mk_drive(ctl).analysis_dir
+    adir.mkdir(parents=True, exist_ok=True)
+    (adir / "manifest.json").write_text("{}")
+    (adir / "suggestions.json").write_text(json.dumps({"suggested_base_vm": {"pick": pick}}))
+    rep = svc.report("aw1")
+    assert rep["catalog_matches"] == matches and rep.get("catalog_note") == note
+    st = svc.status("aw1")
+    assert st["catalog_matches"] == matches and st.get("catalog_note") == note
+
+
+def test_shipped_catalog_maps_the_autopsy_classes():
+    """bases/catalog.yaml is the one mapping: autopsy's class picks land on the bases that run them."""
+    from pathlib import Path
+
+    from vmctl_core.catalog import load_catalog
+
+    cat = load_catalog(Path(__file__).resolve().parent.parent / "bases" / "catalog.yaml")
+
+    def ids(pick):
+        return sorted(b.id for b in cat.bases if b.runs(pick))
+
+    assert ids("windows-9x") == ["win98"]
+    assert ids("osx-legacy") == ["macos-10.6-snowleopard", "osx-tiger"]
+    assert ids("system-7.5.3") == ["q800-system753-v3"]
+    assert ids("modern-browser") == ["win11"]
+    for none in ("windows-3.1", "dosbox", "linux-debian", "amiga-workbench"):
+        assert ids(none) == []
+
+
+def test_pdf_pending_while_autopsy_narrates_then_served(tmp_path):
+    ctl, svc = _service(
+        tmp_path, lambda r: httpx.Response(200, json={"status": "done", "artifacts": "provisional"})
+    )
+    adir = _mk_drive(ctl).analysis_dir
+    adir.mkdir(parents=True, exist_ok=True)
+    (adir / "manifest.json").write_text("{}")
+    st = svc.status("aw1")
+    assert st["pdf_ready"] is False and st["pdf_pending"] is True
+    with pytest.raises(KeyError):
+        svc.pdf_path("aw1", "report.pdf")
+    (adir / "report.pdf").write_bytes(b"%PDF-1.7")
+    st = svc.status("aw1")
+    assert st["pdf_ready"] is True and st["pdf_pending"] is False
+    assert svc.pdf_path("aw1", "report.pdf") == adir / "report.pdf"
+    (adir / "manifest.json").write_text("{}")
+    with pytest.raises(KeyError):
+        svc.pdf_path("aw1", "manifest.json")  # only the report PDFs

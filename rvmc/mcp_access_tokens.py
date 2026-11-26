@@ -1,7 +1,7 @@
 """Per-user / per-project, revocable MCP access tokens (research/36 §4).
 
 Lets an *external* coding agent (Claude Code / Cursor / an MCP SDK script the
-conservator runs themselves) point at ``https://app.vmctl.zkm.de/mcp/<pid>/`` and
+conservator runs themselves) point at ``https://vmctl.example.org/mcp/<pid>/`` and
 drive *their* project's VMs as *themselves*. The shared ``config.mcp_token`` and the
 per-project HMAC token (``rvmc/mcp_token.py``) are the wrong handle to give a person:
 they're project-wide, unrevocable and identify no user. A minted token fixes all three.
@@ -26,9 +26,12 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import secrets
 import time
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 _TS_FMT = "%Y-%m-%dT%H:%M:%S"
 
@@ -69,13 +72,13 @@ class McpAccessTokens:
             return []
 
     def _save(self) -> None:
-        try:
-            self._path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self._path.with_suffix(".json.tmp")
-            tmp.write_text(json.dumps({"rows": self._rows}, indent=2))
-            tmp.replace(self._path)
-        except Exception:
-            pass
+        """Persist the row set. RAISES on failure — a swallowed write turned revoke() into a
+        lie: the row vanished from memory, the caller was told the token was gone, and the
+        on-disk copy kept authenticating until the next restart reloaded it."""
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self._path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps({"rows": self._rows}, indent=2))
+        tmp.replace(self._path)
 
     # --- mint / verify / list / revoke ------------------------------------
     def mint(
@@ -99,7 +102,11 @@ class McpAccessTokens:
             "last_used": None,
         }
         self._rows.append(row)
-        self._save()
+        try:
+            self._save()
+        except Exception:
+            self._rows.pop()  # never hand out a token we failed to persist
+            raise
         return {**self._redact(row), "token": plaintext}
 
     def _find(self, token: str, pid: str) -> dict | None:
@@ -137,7 +144,13 @@ class McpAccessTokens:
         if row is None:
             return None
         row["last_used"] = _now()
-        self._save()
+        # last_used is bookkeeping, NOT authorisation: a failed write here must not turn into an
+        # auth failure (a full disk would lock every token holder out). Log and carry on — unlike
+        # mint/revoke, where the caller is told something durable happened.
+        try:
+            self._save()
+        except Exception as e:
+            logger.warning("mcp access-token store not written (last_used bump): %s", e)
         return row
 
     def resolve(self, token: str, pid: str) -> dict | None:
@@ -171,7 +184,26 @@ class McpAccessTokens:
         if not found. Effect is immediate — the next ``verify`` fails."""
         for i, r in enumerate(self._rows):
             if r.get("id") == tid and r.get("pid") == pid:
-                self._rows.pop(i)
-                self._save()
-                return self._redact(r)
+                row = self._rows.pop(i)
+                try:
+                    self._save()
+                except Exception:
+                    self._rows.insert(i, row)  # keep memory and disk in agreement
+                    raise
+                return self._redact(row)
         return None
+
+    def revoke_project(self, pid: str) -> int:
+        """Delete every row bound to ``pid`` (project delete). Returns the count. A pid
+        can be re-created, so a leftover row would silently authenticate on the new
+        project; raises on a failed write like ``revoke``."""
+        keep = [r for r in self._rows if r.get("pid") != pid]
+        n = len(self._rows) - len(keep)
+        if n:
+            old, self._rows = self._rows, keep
+            try:
+                self._save()
+            except Exception:
+                self._rows = old
+                raise
+        return n

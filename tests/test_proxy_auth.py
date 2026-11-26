@@ -189,6 +189,21 @@ def test_user_from_mcp_username_with_secret_trusted(appmod):
     assert u.role == "owner"
 
 
+def test_user_from_mcp_pipe_separated_groups(appmod):
+    # The Authentik outpost joins groups with "|"; MCP must read them like REST does.
+    u = appmod.auth.user_from_mcp(
+        {
+            "x-authentik-username": "marc",
+            "x-authentik-groups": "rvmc-users|rvmc-owner",
+            "x-rvmc-proxy": PROXY_SECRET,
+        },
+        appmod.config,
+        "demo",
+    )
+    assert u.groups == ["rvmc-users", "rvmc-owner"]
+    assert u.role == "owner"
+
+
 # ============================================================================
 # 4. /plugins — guest-vs-operator origin split
 # ============================================================================

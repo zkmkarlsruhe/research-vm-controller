@@ -48,7 +48,7 @@ def world(appmod, monkeypatch):
     # instance_view() talks to libvirt for the VNC endpoint — the rename path doesn't
     # need a hypervisor, so keep the view to the two fields under test.
     monkeypatch.setattr(
-        appmod.ctl, "instance_view", lambda inst: {"id": inst.id, "name": inst.name}
+        appmod.ctl, "instance_view", lambda inst, states=None: {"id": inst.id, "name": inst.name}
     )
     return reg
 

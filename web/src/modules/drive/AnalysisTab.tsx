@@ -16,7 +16,11 @@ import {
   Text,
   Title,
 } from "@mantine/core";
-import { IconFlask, IconMicroscope } from "@tabler/icons-react";
+import {
+  IconFileTypePdf,
+  IconFlask,
+  IconMicroscope,
+} from "@tabler/icons-react";
 import { isAxiosError } from "axios";
 import { useParams } from "react-router-dom";
 
@@ -31,6 +35,7 @@ import {
   useKbDoc,
   type AnalysisManifest,
   type AnalysisReport,
+  type AnalysisStatus,
 } from "./hooks";
 
 const LAYER_COLOR: Record<string, string> = {
@@ -117,6 +122,8 @@ export function AnalysisTab() {
         </Button>
       </Group>
 
+      {ready && status.data && <PdfLinks pid={pid} status={status.data} />}
+
       {!hasArtwork && !artwork.isLoading && (
         <Alert color="yellow" variant="light">
           No original bundle in <Code>artwork/</Code> yet — upload one in the
@@ -153,6 +160,52 @@ export function AnalysisTab() {
   );
 }
 
+// The PDFs follow the record by minutes (LLM narration, then the export): link them only once
+// they are on the drive.
+function PdfLinks({ pid, status }: { pid: string; status: AnalysisStatus }) {
+  if (status.pdf_ready) {
+    const href = (name: string) =>
+      `/api/v1/projects/${pid}/analysis/pdf/${name}`;
+    return (
+      <Group gap="xs">
+        <Button
+          size="xs"
+          variant="light"
+          component="a"
+          href={href("researcher-report.pdf")}
+          leftSection={<IconFileTypePdf size={14} />}
+        >
+          Researcher report (PDF)
+        </Button>
+        <Button
+          size="xs"
+          variant="light"
+          component="a"
+          href={href("report.pdf")}
+          leftSection={<IconFileTypePdf size={14} />}
+        >
+          Technical annex (PDF)
+        </Button>
+      </Group>
+    );
+  }
+  if (status.pdf_pending) {
+    return (
+      <Group gap="xs" data-testid="pdf-pending">
+        <Loader size="xs" />
+        <Text size="sm" c="dimmed">
+          PDF wird erzeugt
+        </Text>
+      </Group>
+    );
+  }
+  return (
+    <Text size="sm" c="dimmed">
+      No PDF on the drive for this analysis.
+    </Text>
+  );
+}
+
 function Report({ pid, report }: { pid: string; report: AnalysisReport }) {
   const m = report.manifest;
   const rb = report.runbook;
@@ -165,6 +218,14 @@ function Report({ pid, report }: { pid: string; report: AnalysisReport }) {
         <Text fw={600} mb="xs">
           What it is
         </Text>
+        {m.rerender && (
+          <Text size="xs" c="dimmed" mb="xs" data-testid="rerender">
+            Re-rendered {new Date(m.rerender.at).toLocaleString()} (autopsy{" "}
+            {m.rerender.code_version}): base, runbook, requirements and verdict
+            rebuilt from the stored findings; the narrative is the original
+            run&rsquo;s.
+          </Text>
+        )}
         <Table verticalSpacing={4} withRowBorders={false}>
           <Table.Tbody>
             <Def label="Verdict" value={m.verdict} />
@@ -329,6 +390,11 @@ function Report({ pid, report }: { pid: string; report: AnalysisReport }) {
                 </Badge>
               ))}
             </Group>
+            {report.catalog_note && (
+              <Text size="xs" c="orange">
+                {report.catalog_note}
+              </Text>
+            )}
             {(sug.suggested_base_vm.alternatives ?? []).length > 0 && (
               <Text size="xs" c="dimmed">
                 Alternatives: {sug.suggested_base_vm.alternatives!.join(", ")}

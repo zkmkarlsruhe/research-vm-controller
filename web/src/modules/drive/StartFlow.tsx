@@ -4,10 +4,10 @@ import {
   Badge,
   Button,
   Card,
-  Checkbox,
   Code,
   Group,
   Loader,
+  MultiSelect,
   Progress,
   Select,
   Stack,
@@ -39,6 +39,7 @@ import { Link, useParams } from "react-router-dom";
 import { AXIOS } from "../../lib/axios";
 import { del, get, post } from "../../lib/api";
 import type { DataLink } from "../model";
+import { catalogGroups } from "../instances/catalog";
 import { useCatalog, useInstances } from "../instances/hooks";
 import { VmsTab } from "../projects/VmsTab";
 import { HelperSuggestionsPanel } from "./HelpersTab";
@@ -579,14 +580,6 @@ function BaseVmStep({ pid }: { pid: string }) {
   const m = report.data?.manifest;
   const sug = report.data?.suggestions?.suggested_base_vm;
 
-  const toggle = (id: string, on: boolean) =>
-    setBases((cur) => {
-      const set = new Set(cur ?? suggested);
-      if (on) set.add(id);
-      else set.delete(id);
-      return [...set];
-    });
-
   return (
     <Stack maw={560}>
       {/* Report recap — the analyst's verdict + suggestion, shown BEFORE the golden pick so the
@@ -629,28 +622,20 @@ function BaseVmStep({ pid }: { pid: string }) {
       {catalog.isLoading ? (
         <Loader size="sm" />
       ) : (
-        <Stack gap={6}>
-          {(catalog.data ?? []).map((b) => (
-            <Checkbox
-              key={b.id}
-              checked={selected.includes(b.id)}
-              onChange={(e) => toggle(b.id, e.currentTarget.checked)}
-              label={
-                <Group gap="xs">
-                  <Text size="sm">{b.name ?? b.id}</Text>
-                  <Text size="xs" c="dimmed">
-                    {b.os}
-                  </Text>
-                  {suggested.includes(b.id) && (
-                    <Badge size="xs" color="blue" variant="light">
-                      suggested
-                    </Badge>
-                  )}
-                </Group>
-              }
-            />
-          ))}
-        </Stack>
+        <MultiSelect
+          label="Base images"
+          placeholder="pick bases"
+          data={catalogGroups(catalog.data ?? []).map((group) => ({
+            ...group,
+            items: group.items.map((item) => ({
+              ...item,
+              label: `${item.label}${suggested.includes(item.value) ? " — suggested" : ""}`,
+            })),
+          }))}
+          value={selected}
+          onChange={setBases}
+          searchable
+        />
       )}
       <Group>
         <Button

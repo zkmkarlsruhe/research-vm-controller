@@ -57,9 +57,3 @@ def test_unknown_action_raises():
     backstop, _ = _ctl()
     with pytest.raises(ValueError, match="unknown qmp_backstop action"):
         backstop("i1", "nope")
-
-
-def test_status_advertises_qmp_backstop():
-    ctl = types.SimpleNamespace(_transport_selectors={}, _health_pollers={})
-    status = ResearchController.agent_transport_status.__get__(ctl)
-    assert status("i1")["qmp_backstop"] is True  # always available while the domain runs

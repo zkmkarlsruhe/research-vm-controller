@@ -1,5 +1,10 @@
 # Guest-agent control-plane transport resilience — evaluation + dual-pipeline design
 
+Status 2026-11-26: historical evaluation, superseded by VA1. The current controller uses
+`vmctl_core.agentwire` for vioser, direct TCP 9009, and backend sockets. The JSON/HTTP
+adapters, TCP helper, tokens, and outbound polling described below are not supported.
+The current wire and catalog are defined in vmctl-guest-agent's `CONTRACT.md`.
+
 Scope: the **control plane** only — how the `rvmc` host controller sends commands to,
 and gets results from, the in-guest agent ("agentbox" / `rvmc_agent`): `guest_call`,
 `guest_screenshot`, `reg_write`, install-CA, configure-proxy, read event-log, run
@@ -7,6 +12,10 @@ command, etc. The **data plane** (guest ↔ web/plugin proxy, the wbc router/lad
 separate evaluation and is only referenced where the two planes touch
 (`wbc_apply_guest_proxy` drives the guest _through_ this control plane;
 `vmctl_core/network_config.py` is a data-plane contract, out of scope here).
+
+**Status 2026-10-31:** rung F (HTTP outbound poll, §4.10) was built and then removed. rvmc
+no longer has the poll routes, `rvmc/poll_queue.py` or the poll fallback in `guest_call`, and
+guest-agent 0.6.13 drops `--poll`. The sections on rung F are kept as design history.
 
 Every claim is cited `file:line`. Claims are tagged **[V]** verified from code /
 **[I]** inferred (design reasoning or behaviour not directly asserted in code).
@@ -116,10 +125,12 @@ failsafe on `:9611` (`guest_bridge.py:311`, fallback at `controller.py:1532-1536
   secret injected here and enforced by the agent **on TCP only**
   (`tcp_helper.py:118-126`; `rvmc_agent.py:56-57,604-612`; config `agent_tcp_token`,
   `config.py:60-62`). **[V]**
-- **Containment**: legacy-TCP bases can carry an isolated host-only mgmt NIC
-  (`hw.mgmt_nic`, `catalog.py:84-88`); `guest_ip()` then returns ONLY the 10.77.0.0/24
-  lease so the helper dials the contained `:9009`, never the artwork NIC
-  (`libvirt_backend.py:146-151,219-253`). **[V — critical for fallback independence, §3]**
+- **Containment (removed 2026-10-31)**: the isolated host-only mgmt/control NIC
+  (`hw.mgmt_nic` / `hw.control_nic`, network `rvmc-mgmt`, `control_ip()`), the
+  `TransportSelector`/`HealthPoller` failover and the dead-lane TCP pin described in §4
+  were removed from vmctl-core and rvmc: no golden ever set the flag, the bridge never
+  carried traffic, and the pin only cost a 4 s TCP probe per transport error on
+  vioser goldens without a listener. §4 below is kept as the design record.
 - **Mac OS 9**: faceless MacPython HTTP agent on `:9610` (+ `:9611` ctl failsafe) over
   the libvirt NAT (`guest_bridge.py:295-345`; `README.md:31-52`). **[V]**
 - Per-OS `agent_transport()` declarations: `vioser` for linux / win7 / win-modern
@@ -147,6 +158,38 @@ failsafe on `:9611` (`guest_bridge.py:311`, fallback at `controller.py:1532-1536
 > (`agent.py:81-82`) is the user-facing statement of the §1.4 cap.
 
 ---
+
+### 1.7 Heartbeat and reachability (implemented, 2026-11)
+
+The controller's heartbeat thread (`agent_heartbeat_interval`, default 10 s) sends one raw
+`ping` per running instance and records the result in `AgentHealth` (`last_ok`, `rtt_ms`,
+`misses` in a row). Rules (`controller._ping_budget`, `_agent_state`):
+
+| Guest OS label | Ping deadline | "slow" above |
+|---|---|---|
+| `mac*`, `system-*` (emulated PPC/68k) | 15 s | 3000 ms |
+| everything else | 4 s | 1000 ms |
+
+- The pings of one pass run concurrently (one worker per instance, max 16), so a silent
+  slow-tier guest does not delay the others; a pass lasts as long as its slowest ping.
+- The heartbeat waits at most 2 s for a lane other calls hold. A busy lane records neither
+  ok nor miss.
+- `state`: `unreachable` when the agent never answered or missed
+  `agent_unreachable_misses` (default 3) pings in a row; `slow` when it answers but has
+  1..N-1 misses since the last answer or its round trip is above the per-OS threshold;
+  else `ok`.
+- `GET /api/v1/instances/<iid>/guest` returns `state` and keeps `reachable`
+  (= `state != "unreachable"`). Its own fresh ping is capped at 4 s; on a slow tier a
+  timeout of that short ping does not count as a miss (the heartbeat's full deadline
+  decides). `?probe=1` sets `state` from the live `system_info` result.
+- The instance view (`GET /instances`, `GET /instances/<iid>`) carries `agent`
+  (`ok`/`slow`/`unreachable`, `null` while stopped, agentless or not yet polled) from the
+  store, without a guest round trip. The SPA shows it as a badge on the VM card and the
+  VM page.
+- Legacy-TCP guests: `guest_rpc` stamps its own deadline on frames to a `TcpHelper` lane
+  (`rvmc_deadline_s`, removed by the helper before the guest), so the helper waits for the
+  guest as long as the caller does, capped at 315 s (290 s exec ceiling + margin). Frames
+  without it keep the 120 s backstop. vioser and q800 frames are unchanged.
 
 ## 2. Wedge / failure taxonomy
 
@@ -532,4 +575,4 @@ Idempotent reads auto-retry across the switch; mutations either re-issue explici
 (Option A) or are made safe by a request-id dedup LRU baked into `rvmc_agent` (Option B);
 the per-instance mutex plus read-only cross-channel probing prevents split-brain.
 
-**Doc path:** `/x/coding/01-zkm/vmctl/research-vm-controller/docs/guest-agent-transport-resilience.md`
+**Doc path:** `docs/guest-agent-transport-resilience.md`

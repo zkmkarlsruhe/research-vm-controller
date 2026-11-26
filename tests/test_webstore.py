@@ -1,6 +1,7 @@
 """Guest web store (research/69): IP->project fail-closed scoping, legacy-HTML
 listings over real HTTP/1.0, path-traversal rejection, guest upload sanitizing."""
 
+import tempfile
 import urllib.error
 import urllib.request
 from types import SimpleNamespace
@@ -10,7 +11,7 @@ from vmctl_core.drive import ArtworkDrive
 
 from rvmc.config import RvmcConfig
 from rvmc.datalink import DataLinkStore
-from rvmc.webstore import GuestWebStore, IpProjectResolver, parse_multipart
+from rvmc.webstore import GuestWebStore, IpProjectResolver, multipart_file
 
 
 def _store(tmp_path, mapping, **cfg_over):
@@ -198,7 +199,7 @@ def test_upload_sanitizes_and_marks_source_guest(tmp_path):
     store, drives = _store(tmp_path, {"127.0.0.1": "aw1"})
     ArtworkDrive.create(drives, "aw1")
     dl = DataLinkStore(lambda pid: ArtworkDrive(drives / pid).datalink_dir)
-    store.store_upload = lambda pid, fn, data: dl.add(pid, fn, data, source="guest")
+    store.store_upload = lambda pid, fn, f: dl.add_stream(pid, fn, f, source="guest")
     assert store.serve()["ok"] is True
     try:
         base = f"http://127.0.0.1:{store.port}"
@@ -249,10 +250,68 @@ def test_upload_disabled_is_403(tmp_path):
         store.stop()
 
 
-def test_parse_multipart_preserves_binary():
+def test_multipart_file_preserves_binary():
     payload = b"line1\r\nline2\x00\xff\r\n"  # CRLFs inside the data survive
     body, ctype = _multipart("bin.dat", payload)
-    fields = parse_multipart(ctype, body)
-    assert fields["file"] == ("bin.dat", payload)
-    with pytest.raises(ValueError):
-        parse_multipart("text/plain", b"nope")
+    with tempfile.TemporaryFile() as f:
+        f.write(body)
+        assert multipart_file(ctype, f) == "bin.dat"
+        assert f.read() == payload  # positioned at the data, truncated after it
+    with tempfile.TemporaryFile() as f:
+        f.write(b"nope")
+        with pytest.raises(ValueError):
+            multipart_file("text/plain", f)
+
+
+def test_port80_redirect_goes_below_transparent_capture(tmp_path, monkeypatch):
+    """A Director work: the store's :80 REDIRECT was re-inserted at position 1 on an rvmc restart,
+    in front of a running instance's transparent-capture DNAT, and the work drew the store's
+    folder listing. The store must land BELOW every capture rule, whatever the add order."""
+    import subprocess
+
+    store, _ = _store(tmp_path, {}, per_project_net=True)
+    listing = "\n".join(
+        [
+            "-P PREROUTING ACCEPT",
+            "-A PREROUTING -i rvmc-p20 -p tcp -m multiport --dports 80 -m comment "
+            "--comment rvmc-wbc-transparent:p:work -j DNAT --to-destination 10.177.2.1:28700",
+            "-A PREROUTING -m addrtype --dst-type LOCAL -j DOCKER",
+            "-A PREROUTING -i rvmc-p30 -p tcp -m multiport --dports 80 -m comment "
+            "--comment rvmc-wbc-transparent:p:other -j DNAT --to-destination 10.177.3.1:28700",
+        ]
+    )
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **kw):
+        calls.append(cmd)
+        rc = 1 if "-D" in cmd else 0  # no stale copy to delete
+        return subprocess.CompletedProcess(cmd, rc, stdout=listing if "-S" in cmd else "")
+
+    monkeypatch.setattr("rvmc.webstore.subprocess.run", fake_run)
+    assert store.ensure_port80_redirect()["ok"]
+    insert = next(c for c in calls if "-I" in c)
+    assert insert[insert.index("-I") + 2] == "4"  # just below the last capture rule (3)
+
+
+def test_port80_redirect_scoped_to_project_gateway(tmp_path, monkeypatch):
+    """Project nets route off-subnet via the gateway; an interface-only redirect caught every
+    off-subnet :80 and an offline artwork drew the store listing. The redirect must match only
+    the bridge's own (gateway) address, and the old interface-only rule is removed."""
+    import subprocess
+
+    store, _ = _store(tmp_path, {}, per_project_net=True)
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **kw):
+        calls.append(cmd)
+        rc = 0 if "-D" in cmd and calls.count(cmd) == 1 else (1 if "-D" in cmd else 0)
+        return subprocess.CompletedProcess(cmd, rc, stdout="")
+
+    monkeypatch.setattr("rvmc.webstore.subprocess.run", fake_run)
+    assert store.ensure_port80_redirect()["ok"]
+    insert = next(c for c in calls if "-I" in c)
+    rule = " ".join(insert)
+    assert "-i rvmc-p+ -m addrtype --dst-type LOCAL --limit-iface-in" in rule
+    deleted = [" ".join(c) for c in calls if "-D" in c]
+    legacy = f"-p tcp -i rvmc-p+ --dport 80 -j REDIRECT --to-ports {store.port}"
+    assert any(d.endswith(legacy) for d in deleted)

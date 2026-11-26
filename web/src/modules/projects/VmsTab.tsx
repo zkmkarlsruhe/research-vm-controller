@@ -14,8 +14,10 @@ import { notifications } from "@mantine/notifications";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link, useParams } from "react-router-dom";
 
+import { catalogGroups } from "../instances/catalog";
 import { post } from "../../lib/api";
 import { useCatalog, useInstances } from "../instances/hooks";
+import { AgentBadge } from "../vm/AgentBadge";
 
 const STATE_COLOR: Record<string, string> = {
   running: "green",
@@ -50,10 +52,7 @@ export function VmsTab() {
           <Select
             label="Base image"
             placeholder="pick a base"
-            data={(catalog.data ?? []).map((b) => ({
-              value: b.id,
-              label: b.name ?? `${b.id} (${b.os})`,
-            }))}
+            data={catalogGroups(catalog.data ?? [])}
             value={base}
             onChange={setBase}
             style={{ minWidth: 240 }}
@@ -83,7 +82,12 @@ export function VmsTab() {
             >
               <Group justify="space-between">
                 <Text fw={600}>{i.name || i.id}</Text>
-                <Badge color={STATE_COLOR[i.state] ?? "blue"}>{i.state}</Badge>
+                <Group gap={4}>
+                  <AgentBadge inst={i} />
+                  <Badge color={STATE_COLOR[i.state] ?? "blue"}>
+                    {i.state}
+                  </Badge>
+                </Group>
               </Group>
               <Text size="xs" c="dimmed">
                 {i.name ? (

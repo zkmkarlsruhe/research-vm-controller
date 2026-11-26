@@ -66,9 +66,10 @@ class WebsockifyManager:
         cmd += [f"{self.listen}:{self.port}"]
         self._proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-    def set_token(self, iid: str, host: str, port: int) -> str:
+    def set_token(self, iid: str, host: str, port: int | str) -> str:
         """Mint (or refresh) a random screen token for ``iid`` mapping it to the VM's VNC
-        ``host:port``. Returns the token. A fresh random token is minted each call so a
+        ``host:port`` (``unix_socket:<path>`` for a unix socket, websockify's TokenFile
+        syntax). Returns the token. A fresh random token is minted each call so a
         re-grant rotates it; the previous token file (if any) is removed."""
         old = self._tokens.get(iid)
         if old:

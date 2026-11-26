@@ -119,6 +119,13 @@ class AnalysisService:
             status = m.analysis.status or "none"
 
         out = {"status": status, "job_id": pid, "remote": remote, "report_ready": manifest_written}
+        # The record is written (and the status terminal) before the LLM narration and the PDF
+        # render; report.pdf lands minutes later.
+        out["pdf_ready"] = (adir / "report.pdf").is_file()
+        # autopsy marks that window "provisional"; without it a missing PDF is not coming.
+        out["pdf_pending"] = (
+            manifest_written and not out["pdf_ready"] and remote.get("artifacts") == "provisional"
+        )
         # mirror the resolved state (+ base suggestion) into drive.yaml once
         m = drive.load()
         base_pick = self._base_pick(adir) if manifest_written else ""
@@ -129,7 +136,7 @@ class AnalysisService:
             drive.save(m)
         if base_pick:
             out["base_suggestion"] = base_pick
-            out["catalog_matches"] = self._catalog_matches(base_pick)
+            out.update(self._catalog_fit(base_pick))
         # STEP 1.5 PAUSE: autopsy holds at ``awaiting-confirmation`` when the upload looks like it
         # bundles a runtime installer alongside the art. Surface the report so the workbench can put
         # the "is this only the artwork?" question to the researcher (never a rejection — it asks).
@@ -194,7 +201,7 @@ class AnalysisService:
         }
         pick = self._base_pick(adir)
         if pick:
-            out["catalog_matches"] = self._catalog_matches(pick)
+            out.update(self._catalog_fit(pick))
         return out
 
     def kb_doc(self, pid: str, name: str) -> str:
@@ -211,19 +218,34 @@ class AnalysisService:
                 f"kb doc unreadable ({name}) — fix drive permissions (chown to the rvmc user)"
             ) from e
 
+    #: The rendered reports a researcher downloads (written next to the record by autopsy).
+    PDFS = ("report.pdf", "researcher-report.pdf")
+
+    def pdf_path(self, pid: str, name: str) -> Path:
+        """A report PDF on the drive (allow-listed name)."""
+        p = self.ctl.drive(pid).analysis_dir / name
+        if name not in self.PDFS or not p.is_file():
+            raise KeyError(name)
+        return p
+
     # --- helpers ----------------------------------------------------------------
     def _base_pick(self, adir: Path) -> str:
         sug = _load_json(adir / "suggestions.json")
         return str((sug.get("suggested_base_vm") or {}).get("pick") or "")
 
-    def _catalog_matches(self, pick: str) -> list[str]:
-        """Catalog base ids whose OS matches autopsy's pick (pre-fills 'start VM')."""
+    def _catalog_fit(self, pick: str) -> dict:
+        """``catalog_matches``: the base ids that run autopsy's pick (their ``os`` or
+        ``os_aliases`` in catalog.yaml) — pre-fills 'start VM'. None found: ``catalog_note``
+        says so, so an empty list never reads as "not computed"."""
         try:
             bases = self.ctl.catalog().bases
-        except Exception:
-            return []
-        want = pick.lower().replace(" ", "-")
-        return [b.id for b in bases if (b.os or "").lower().replace(" ", "-") == want]
+        except Exception as e:
+            return {"catalog_matches": [], "catalog_note": f"base catalog unreadable: {e}"}
+        matches = [b.id for b in bases if b.runs(pick)]
+        out: dict = {"catalog_matches": matches}
+        if not matches:
+            out["catalog_note"] = f"no base in the catalog runs {pick!r}"
+        return out
 
 
 def _load_json(p: Path) -> dict:
