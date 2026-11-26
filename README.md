@@ -46,17 +46,24 @@ iptables/sudo step.
 | Postgres + the autopsy service (`RVMC_AUTOPSY_URL`) | **artwork-autopsy** analysis handoff |
 
 For the multi-tenant **server** deployment (Traefik + Authentik forward-auth RBAC), leave
-`RVMC_AUTH_MODE` at its default (`forward`) and see [`deploy/`](deploy/).
+`RVMC_AUTH_MODE` at its default (`forward`) and see [`DEPLOY.md`](DEPLOY.md).
 
 ## Docs
 
 - [`PLAN.md`](PLAN.md) — design & build plan (domain model, flows, milestones)
-- [`research/`](research/) — deep-dive notes: snapshots, noVNC, guest I/O, network monitor, web-IDE/AI/MCP
-- [`docs/diagrams/`](docs/diagrams/) — architecture diagrams (three audience altitudes) + generators
-- **KB context** (why / funding / infra-source / people): Outline card `b212f7a8-217c-4b82-aeba-ef9aa19c0b85`
+- [`CONTRIBUTING.md`](CONTRIBUTING.md) — checkout layout, dev setup, the checks CI runs
 
-The KB holds the *cross-cutting context* (people, funding, GARR-vs-GWDG, decisions); this repo
-holds *how it's built*. They cross-link — keep it that way, don't duplicate.
+**Feedback:** [GitHub issues](https://github.com/zkmkarlsruhe/research-vm-controller/issues) or [hello@vmctl.org](mailto:hello@vmctl.org).
+
+## Part of the vmctl family
+
+An artwork flows **analysis → workbench → exhibition**:
+
+1. **Analysis** — [`artwork-autopsy`](https://github.com/zkmkarlsruhe/artwork-autopsy) works out what the artwork is and what it needs to run.
+2. **Workbench** — [`research-vm-controller`](https://github.com/zkmkarlsruhe/research-vm-controller) (this repo) revives it in a period VM.
+3. **Exhibition** — [`exhibition-vm-controller`](https://github.com/zkmkarlsruhe/exhibition-vm-controller) runs a self-healing exhibition copy.
+
+Superproject with the family repositories as submodules: [`zkmkarlsruhe/vmctl`](https://github.com/zkmkarlsruhe/vmctl) · project site: [vmctl.org](https://vmctl.org)
 
 ## License
 
