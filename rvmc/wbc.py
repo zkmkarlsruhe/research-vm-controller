@@ -40,6 +40,7 @@ from __future__ import annotations
 import base64
 import ipaddress
 import json
+import logging
 import os
 import secrets
 import shlex
@@ -55,6 +56,15 @@ from datetime import datetime
 from pathlib import Path
 
 import yaml
+
+from .spawner import traefik_dir
+
+log = logging.getLogger(__name__)
+
+WBC_IMAGE_UNSET = (
+    "wayback cache proxy disabled: set RVMC_WBC_IMAGE "
+    "(build it from github.com/zkmkarlsruhe/wayback-cache-proxy)"
+)
 
 # Valid throttle speeds the proxy understands (proxy throttle.SPEED_TIERS).
 SPEEDS = ("none", "14.4k", "28.8k", "56k", "isdn", "dsl")
@@ -311,7 +321,8 @@ class WbcProxy:
     def __init__(self, config, nets=None) -> None:
         self.cfg = config
         self.work = Path(config.spawner_work_dir or (Path(config.state_dir) / "projects"))
-        self.dyn = Path(config.traefik_dynamic_dir)
+        d = getattr(config, "traefik_dynamic_dir", None)
+        self.dyn: Path | None = Path(d) if d else None  # writes go through traefik_dir()
         self.network = config.stack_network
         self.image = config.wbc_image
         self.redis_image = config.wbc_redis_image
@@ -741,7 +752,17 @@ class WbcProxy:
         return secret
 
     def _route_file(self, pid: str) -> Path:
-        return self.dyn / f"project_{pid}_wbc.yml"
+        return traefik_dir(self.cfg) / f"project_{pid}_wbc.yml"
+
+    def _unconfigured(self) -> str:
+        """Why no proxy can be brought up on this host ("" = configured)."""
+        if not self.image:
+            return WBC_IMAGE_UNSET
+        try:
+            traefik_dir(self.cfg)
+        except RuntimeError as e:
+            return f"wayback cache proxy disabled: {e}"
+        return ""
 
     def _plugin_backends(self, pid: str, *, own_only: bool = False) -> list[tuple[str, str]]:
         """(hostname, base_url) for every backend-shim plugin available to this project — its OWN
@@ -1085,6 +1106,8 @@ class WbcProxy:
 
     def up(self, pid: str) -> dict:
         """:meth:`_up` under the in-flight marker."""
+        if err := self._unconfigured():
+            return {"ok": False, "gateway": False, "error": err}
         self._compose_file(pid).parent.mkdir(parents=True, exist_ok=True)
         with self._in_flight(pid):
             return self._up(pid)
@@ -1121,7 +1144,7 @@ class WbcProxy:
         # its code-server. Ensure Traefik is attached so /project_<pid>/wbc/ still routes
         # (no-op if the spawner already attached it for the code-server).
         self._spawner()._attach_traefik(pid)
-        self.dyn.mkdir(parents=True, exist_ok=True)
+        self._route_file(pid).parent.mkdir(parents=True, exist_ok=True)
         self._route_file(pid).write_text(_ROUTE.format(pid=pid, port=self.port))
         return {
             "ok": r.returncode == 0,
@@ -1135,6 +1158,8 @@ class WbcProxy:
 
     def enable_archiving(self, pid: str) -> dict:
         """Turn ON archived-web serving (pywb/cache/wayback) and converge the gateway."""
+        if err := self._unconfigured():
+            raise RuntimeError(err)
         cfg = self.get_config(pid)
         cfg["enabled"] = True
         self._put_config(pid, cfg)
@@ -1200,8 +1225,7 @@ class WbcProxy:
         # Detach Traefik + GC the net only if the code-server fragment isn't still on the
         # shared project net (the spawner's helper checks remaining members first).
         self._spawner()._teardown_net(pid)
-        route = self._route_file(pid)
-        if route.exists():
+        if self.dyn and (route := self._route_file(pid)).exists():
             route.unlink()
         cfg = self.get_config(pid)
         cfg["enabled"] = False
@@ -1252,7 +1276,11 @@ class WbcProxy:
         pin bump (Renovate + autodeploy) reaches stacks that run across the rvmc restart. The pin
         carries the digest, so a same-tag rebuild differs too. ``up`` re-renders the compose and
         ``up -d`` recreates only changed services (redis/pywb stay). Stopped stacks are left
-        alone. Per-project best-effort: one failure does not stop the rest."""
+        alone. Per-project best-effort: one failure does not stop the rest. Skipped (one log line)
+        when no image is configured."""
+        if not self.image:
+            log.warning("wbc image reconcile skipped: %s", WBC_IMAGE_UNSET)
+            return []
         out: list[dict] = []
         for pid in pids:
             try:
@@ -1328,7 +1356,7 @@ class WbcProxy:
         return {
             "enabled": cfg["enabled"],
             "running": "running" in out,
-            "route": self._route_file(pid).exists(),
+            "route": bool(self.dyn and self._route_file(pid).exists()),
             "path": f"/project_{pid}/wbc/",
             # the guest-reachable proxy address (was wbc-project_<pid>:8888, which the
             # guest can't resolve/reach — fixed here).

@@ -167,16 +167,18 @@ def test_gate_and_scope_check_use_the_same_helper():
 # --- A3: the shipped default token refuses to publish an MCP channel ----------------------------
 
 
-def test_default_mcp_token_refuses_to_mount(tmp_path, monkeypatch):
-    """A deployment that never sets RVMC_MCP_TOKEN would publish a channel whose secret is in
-    the source. REST stays up (so the box is reachable and says why), MCP does not."""
+@pytest.mark.parametrize("token", ["changeme-mcp-token", ""])
+def test_default_mcp_token_refuses_to_mount(tmp_path, monkeypatch, token):
+    """A deployment that never sets RVMC_MCP_TOKEN (empty default) or still carries the old
+    public default would publish a channel without a secret. REST stays up (so the box is
+    reachable and says why), MCP does not."""
     import importlib
     import os
 
     from starlette.routing import Mount
 
     os.environ["RVMC_STATE_DIR"] = str(tmp_path)
-    os.environ["RVMC_MCP_TOKEN"] = "changeme-mcp-token"
+    os.environ["RVMC_MCP_TOKEN"] = token
     os.environ["RVMC_AUTHENTIK_URL"] = ""
     import rvmc.config as cfgmod
 

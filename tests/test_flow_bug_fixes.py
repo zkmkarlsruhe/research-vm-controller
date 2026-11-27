@@ -22,6 +22,8 @@ def test_wbc_up_does_not_pass_remove_orphans(tmp_path):
     class _Wbc(WbcProxy):
         def __init__(self):
             self.dyn = tmp_path / "dyn"
+            self.cfg = SimpleNamespace(traefik_dynamic_dir=self.dyn)
+            self.image = "img"
             self.port = 8080
             self.nets = None
 

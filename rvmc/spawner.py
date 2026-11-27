@@ -15,6 +15,7 @@ state dir. `docker compose -p project_<pid>` per project; teardown keeps the plu
 from __future__ import annotations
 
 import json
+import logging
 import os
 import shlex
 import shutil
@@ -114,23 +115,20 @@ echo "vmctl: AI setup done."
 # identity to MCP); autocomplete -> LiteLLM /v1 (fast coder model); MCP -> /mcp/<pid>.
 # Continue ignores MCP server `instructions`, so the prompt-injection rule rides as a Continue
 # rule (appended to every chat/agent system prompt); JSON-quoted = a valid YAML scalar.
+# One Continue model entry; a role whose model alias is unset is left out (no default model).
+_CONTINUE_MODEL = """
+  - name: {name}
+    provider: openai
+    apiBase: {api_base}
+    apiKey: {api_key}
+    model: {model}
+    roles: [{roles}]"""
+
 _CONTINUE_YAML = """\
 name: vmctl-project-{pid}
 version: 0.0.1
 schema: v1
-models:
-  - name: project-chat
-    provider: openai
-    apiBase: {owui_api}
-    apiKey: {owui_key}
-    model: {chat_model}
-    roles: [chat, edit, apply]
-  - name: project-autocomplete
-    provider: openai
-    apiBase: {llm_url}
-    apiKey: {llm_key}
-    model: {autocomplete_model}
-    roles: [autocomplete]
+models:{models}
 mcpServers:
   - name: vmctl-{pid}
     type: streamable-http
@@ -213,15 +211,30 @@ def run_compose(
 
 # One-time embedded-outpost forward-auth middleware + the /outpost.goauthentik.io/
 # route (the redirect/callback handshake must reach the outpost). Written once into
-# deploy/traefik/dynamic/authentik-fa.yml; every per-project route references
+# <traefik_dynamic_dir>/authentik-fa.yml; every per-project route references
 # `authentik@file`. (research 07 §2.1)
 from .authentik import AUTH_RESPONSE_HEADERS as _AK_HEADERS  # noqa: E402
 from .capabilities import UNTRUSTED_CONTENT_RULE  # noqa: E402
 from .mcp_token import project_mcp_token  # noqa: E402
 
+log = logging.getLogger(__name__)
+
+
+def traefik_dir(cfg) -> Path:
+    """The Traefik file-provider dir routes are written to. No default: refuse rather than
+    write route files into the CWD."""
+    d = getattr(cfg, "traefik_dynamic_dir", None)
+    if not d:
+        raise RuntimeError(
+            "traefik_dynamic_dir is not set: set RVMC_TRAEFIK_DYNAMIC_DIR to the Traefik "
+            "file-provider directory"
+        )
+    return Path(d)
+
+
 _FA_FILE = "authentik-fa.yml"
 _FA = """\
-# Forward-auth via the SHARED edge Authentik embedded outpost (post-cutover, sso.vmctl.org
+# Forward-auth via the SHARED edge Authentik embedded outpost ({{origin}}
 # — research 07 §2.1). Written once by the spawner IF ABSENT; per-project routes attach
 # `authentik@file`. The /outpost.goauthentik.io/ route carries the login redirect/callback
 # handshake to the outpost. Keep in sync with deploy/traefik/dynamic/authentik-fa.yml.
@@ -235,7 +248,7 @@ http:
   middlewares:
     authentik:
       forwardAuth:
-        address: "https://sso.vmctl.org/outpost.goauthentik.io/auth/traefik"
+        address: "{{origin}}/outpost.goauthentik.io/auth/traefik"
         trustForwardHeader: true
         authResponseHeaders:
 {headers}
@@ -243,7 +256,7 @@ http:
     authentik-outpost:
       loadBalancer:
         servers:
-          - url: "https://sso.vmctl.org"
+          - url: "{{origin}}"
 """.format(headers="\n".join(f"          - {h}" for h in _AK_HEADERS))
 
 
@@ -252,7 +265,8 @@ class Spawner:
         self.cfg = config
         self.work = Path(config.spawner_work_dir or (Path(config.state_dir) / "projects"))
         self.drives_root = config.drives_root_path
-        self.dyn = Path(config.traefik_dynamic_dir)
+        d = getattr(config, "traefik_dynamic_dir", None)
+        self.dyn: Path | None = Path(d) if d else None  # writes go through traefik_dir()
         self.network = config.stack_network
         self.image = config.code_server_image
         self.docker = shlex.split(config.docker_cmd)
@@ -349,11 +363,17 @@ class Spawner:
 
     def _ensure_fa_file(self) -> None:
         """Write the one-time embedded-outpost forward-auth middleware + outpost
-        route (idempotent — only writes if absent)."""
-        self.dyn.mkdir(parents=True, exist_ok=True)
-        fa = self.dyn / _FA_FILE
+        route (idempotent — only writes if absent). The outpost origin is https://<authentik_host>;
+        without RVMC_AUTHENTIK_HOST the file is not written."""
+        host = (getattr(self.cfg, "authentik_host", "") or "").strip()
+        if not host:
+            log.warning("forward-auth file not written: set RVMC_AUTHENTIK_HOST")
+            return
+        dyn = traefik_dir(self.cfg)
+        dyn.mkdir(parents=True, exist_ok=True)
+        fa = dyn / _FA_FILE
         if not fa.exists():
-            fa.write_text(_FA)
+            fa.write_text(_FA.format(origin=f"https://{host}"))
 
     def _ensure_authentik(self, pid: str) -> dict:
         """Best-effort: stamp the forward-auth file + provision the project's
@@ -361,7 +381,7 @@ class Spawner:
         result: dict = {}
         try:
             self._ensure_fa_file()
-        except OSError as e:  # pragma: no cover - fs errors
+        except (OSError, RuntimeError) as e:  # fs errors / no RVMC_TRAEFIK_DYNAMIC_DIR
             result["fa_file"] = f"error: {e}"
         try:
             from .authentik import client_from_config
@@ -433,16 +453,35 @@ class Spawner:
         else:
             ac_base, ac_key = chat_base, key
         mcp_url = f"{self._external_host().rstrip('/')}/mcp/{pid}/"
+        models = ""
+        for name, env, attr, base, mkey, roles in (
+            (
+                "project-chat",
+                "RVMC_CODE_AI_CHAT_MODEL",
+                "code_ai_chat_model",
+                chat_base,
+                key,
+                "chat, edit, apply",
+            ),
+            (
+                "project-autocomplete",
+                "RVMC_CODE_AI_AUTOCOMPLETE_MODEL",
+                "code_ai_autocomplete_model",
+                ac_base,
+                ac_key,
+                "autocomplete",
+            ),
+        ):
+            model = (getattr(self.cfg, attr, "") or "").strip()
+            if not model:
+                log.info("continue.yaml for %s: no %s model, set %s", pid, name, env)
+                continue
+            models += _CONTINUE_MODEL.format(
+                name=name, api_base=base, api_key=mkey or "none", model=model, roles=roles
+            )
         cont = _CONTINUE_YAML.format(
             pid=pid,
-            owui_api=chat_base,
-            owui_key=key or "none",
-            chat_model=getattr(self.cfg, "code_ai_chat_model", "zkm/gwdg-qwen"),
-            llm_url=ac_base,
-            llm_key=ac_key or "none",
-            autocomplete_model=getattr(
-                self.cfg, "code_ai_autocomplete_model", "zkm/gwdg-qwen-coder"
-            ),
+            models=models or " []",
             mcp_url=mcp_url,
             # Per-project bearer (HMAC of the shared secret + pid) — NOT the raw shared
             # mcp_token, so reading project A's config can't be replayed against /mcp/<B>.
@@ -511,6 +550,7 @@ class Spawner:
         `owui_key` (optional): a per-user OWUI key to bake into the IDE agent's config so
         its chat/agent turns run as the real user (research/28 §4). Defaults to the
         service key; the call site can stay `up(pid)` for the legacy/degraded path."""
+        dyn = traefik_dir(self.cfg)  # fail before any container comes up without a route
         pdir = self.plugins_dir(pid)
         pdir.mkdir(parents=True, exist_ok=True)
         self._seed_plugin(pid)
@@ -530,8 +570,8 @@ class Spawner:
         # Cross-project isolation: the container is now on its OWN net (proj_<pid>),
         # unreachable from other projects. Attach Traefik so it can still route in.
         traefik_attached = self._attach_traefik(pid)
-        self.dyn.mkdir(parents=True, exist_ok=True)
-        (self.dyn / f"project_{pid}.yml").write_text(_ROUTE.format(pid=pid))
+        dyn.mkdir(parents=True, exist_ok=True)
+        (dyn / f"project_{pid}.yml").write_text(_ROUTE.format(pid=pid))
         # absolute URL via the public host so "Open editor" works regardless of how the
         # SPA itself was reached (the path only resolves behind Traefik, not on :8000).
         return {
@@ -561,8 +601,7 @@ class Spawner:
         # and GC the net — but only if the wbc fragment isn't still holding it.
         self._compose(pid, "down", *(["-v"] if purge else []))
         self._teardown_net(pid)
-        route = self.dyn / f"project_{pid}.yml"
-        if route.exists():
+        if self.dyn and (route := self.dyn / f"project_{pid}.yml").exists():
             route.unlink()
         return {"ok": True, "purged": purge}
 
@@ -571,7 +610,7 @@ class Spawner:
         out = r.stdout.strip()
         return {
             "running": "running" in out,
-            "route": (self.dyn / f"project_{pid}.yml").exists(),
+            "route": bool(self.dyn and (self.dyn / f"project_{pid}.yml").exists()),
             "path": f"/project_{pid}/code/",
             "detail": out,
         }

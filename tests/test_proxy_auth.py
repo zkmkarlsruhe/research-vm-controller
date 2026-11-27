@@ -33,6 +33,7 @@ def appmod(tmp_path_factory):
     os.environ["RVMC_STATE_DIR"] = str(state)
     os.environ["RVMC_AUTHENTIK_URL"] = ""  # offline: groups_for_user -> []
     os.environ["RVMC_PROXY_SECRET"] = PROXY_SECRET
+    os.environ["RVMC_MCP_TOKEN"] = "test-mcp-token"  # no default: the gate needs a secret
     import rvmc.config as cfgmod
 
     importlib.reload(cfgmod)

@@ -41,8 +41,9 @@ def test_loader_rejects_unknown_kind(tmp_path):
         load_catalog(path)
 
 
-def test_shipped_catalog_holds_goldens_only():
+def test_example_catalog_loads_and_holds_goldens_only():
     # per-artwork bases live in RVMC_WORK_CATALOG_DIR, outside the repository
-    catalog = load_catalog(Path(__file__).parents[1] / "bases/catalog.yaml")
-    assert catalog.bases
+    catalog = load_catalog(Path(__file__).parents[1] / "bases/catalog.example.yaml")
+    assert {b.hw.backend for b in catalog.bases} == {"", "q800", "process"}
+    assert any(b.hw.aux_disks for b in catalog.bases)  # the OpenCore family
     assert all(base.kind == "golden" and base.artwork is None for base in catalog.bases)

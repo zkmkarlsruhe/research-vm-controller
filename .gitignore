@@ -15,10 +15,12 @@ web/dist/
 web/openapi.json
 web/*.tsbuildinfo
 rvmc/static/
-# the golden binaries in bases/ stay node-local (also caught by *.qcow2/*.iso below),
-# but the catalog manifest is tracked config — deployed by `git pull` (vmctl-deploy/deploy.sh).
+# the golden binaries in bases/ stay node-local (also caught by *.qcow2/*.iso below), and so does
+# the host catalog; only bases/catalog.example.yaml is tracked.
 bases/*
-!bases/catalog.yaml
+bases/catalog.yaml
+bases/catalog.local.yaml
+!bases/catalog.example.yaml
 state/
 isos/
 *.iso

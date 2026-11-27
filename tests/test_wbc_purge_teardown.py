@@ -23,6 +23,14 @@ def ctl(monkeypatch, tmp_path):
     monkeypatch.setenv("RVMC_STATE_DIR", str(tmp_path / "state"))
     monkeypatch.setenv("RVMC_DRIVES_ROOT", str(tmp_path / "drives"))
     monkeypatch.setenv("RVMC_PLUGINS_DIR", str(tmp_path / "plugins"))
+    catalog = tmp_path / "catalog.yaml"
+    catalog.write_text(
+        "bases:\n"
+        "- {id: winxp-fresh, path: a.qcow2, os: windows-xp, agent: true}\n"
+        "- {id: osx-tiger, path: b.qcow2, os: mac-os-x-tiger, agent: true}\n"
+        "- {id: macos-10.6-snowleopard, path: c.qcow2, os: macos-10.6, agent: true}\n"
+    )
+    monkeypatch.setenv("RVMC_CATALOG_PATH", str(catalog))
     c = ResearchController()
     c.registry.create_project("p")
     return c

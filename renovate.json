@@ -8,27 +8,5 @@
   ],
   "registryAliases": {
     "docker.io": "harbor.zkm.de/dockerhub-cache"
-  },
-  "customManagers": [
-    {
-      "customType": "regex",
-      "description": "wbc proxy image pinned in rvmc/config.py (wbc_image default, rendered into the per-project compose at runtime, so no file Renovate would scan natively). Calver tag from the wayback-cache-proxy main pipeline plus digest.",
-      "managerFilePatterns": [
-        "/^rvmc/config\\.py$/"
-      ],
-      "matchStrings": [
-        "wbc_image: str = \"(?<depName>harbor\\.zkm\\.de/mutech/wayback-cache-proxy):(?<currentValue>[^@\"\\s]+)@(?<currentDigest>sha256:[a-f0-9]{64})\""
-      ],
-      "datasourceTemplate": "docker"
-    }
-  ],
-  "packageRules": [
-    {
-      "description": "Only the calver tags (YYYY.MM.DD.<pipeline iid>) are versions; :latest and :<sha> are not.",
-      "matchPackageNames": [
-        "harbor.zkm.de/mutech/wayback-cache-proxy"
-      ],
-      "versioning": "regex:^(?<major>\\d{4})\\.(?<minor>\\d{2})\\.(?<patch>\\d{2})\\.(?<build>\\d+)$"
-    }
-  ]
+  }
 }

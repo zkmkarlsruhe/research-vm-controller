@@ -151,8 +151,8 @@ class RvmcConfig(BaseSettings):
     authentik_external_host: str = ""  # public origin, default https://app.<stack_domain>
 
     # /mcp gate: allow if Authentik header present OR this token matches
-    # (X-RVMC-MCP-Token). Change in prod via the config file / RVMC_MCP_TOKEN.
-    mcp_token: str = "changeme-mcp-token"
+    # (X-RVMC-MCP-Token). No default: unset (RVMC_MCP_TOKEN) => the MCP endpoints are not mounted.
+    mcp_token: str = ""
 
     # AI chat engine = OWUI. OWUI owns the model catalog + the agentic tool loop;
     # we do NOT pick models here. Empty => chat reports "not configured".
@@ -165,7 +165,7 @@ class RvmcConfig(BaseSettings):
     # as the `agent_run` MCP tool. It reaches the LiteLLM endpoint at ``llm_url`` (below), billed to
     # the project's group key (BYO-AI) with ``llm_key`` as the fallback. ``agent_model`` is the alias
     # it drives (wants a capable tool-calling model). Empty ``llm_url``/``agent_model`` => not configured.
-    agent_model: str = "zkm/gwdg-mistral"
+    agent_model: str = ""  # RVMC_AGENT_MODEL
 
     # per-project workspace spawner (code-server etc.) — research/24
     code_server_image: str = "codercom/code-server:latest"
@@ -177,7 +177,9 @@ class RvmcConfig(BaseSettings):
     # project net so Traefik can still route /project_<pid>/{code,wbc}/. Override if the
     # stack's Traefik container is renamed (default = live stack's name).
     traefik_container: str = "vmctl-traefik-1"
-    traefik_dynamic_dir: str = "deploy/traefik/dynamic"  # where the spawner writes routes
+    # where the spawner + wbc write their Traefik file-provider routes (RVMC_TRAEFIK_DYNAMIC_DIR);
+    # unset => spawning a code-server / wayback proxy fails instead of writing into the CWD
+    traefik_dynamic_dir: Path | None = None
     spawner_work_dir: str = ""  # default: <state_dir>/projects
     # how the controller invokes docker. Plain `docker`: the service user is in the docker
     # group, and only then does a pull use its ~/.docker/config.json (registry logins such as
@@ -203,18 +205,19 @@ class RvmcConfig(BaseSettings):
     # autocomplete (research/28 §4). llm_url defaults to https://llm.<domain>/v1.
     llm_url: str = ""  # e.g. https://llm.example.org/v1
     llm_key: str = ""  # per-project LiteLLM virtual key (optional)
-    code_ai_chat_model: str = "zkm/gwdg-qwen"  # chat/edit/apply role
-    code_ai_autocomplete_model: str = "zkm/gwdg-qwen-coder"  # autocomplete role (coder model)
+    # model aliases (RVMC_CODE_AI_CHAT_MODEL / RVMC_CODE_AI_AUTOCOMPLETE_MODEL); unset => that
+    # role is left out of the generated continue.yaml
+    code_ai_chat_model: str = ""  # chat/edit/apply role
+    code_ai_autocomplete_model: str = ""  # autocomplete role (coder model)
     code_ai_owui_panel: bool = True  # add an OWUI webview panel (shared history)
 
     # per-project wayback-cache-proxy (wbc) — enableable feature, research/24 §5.2.
     # OFF by default per project; enabling renders+ups the self-hosted
     # wayback-cache-proxy + a redis
-    # cache, one stack per project. The image comes from that repo's CI on main
-    # (git.zkm.de MuTech/infra/utilities/wayback-cache-proxy, Harbor, revision label =
-    # commit), pinned as <calver>@sha256 so a host never runs a hand-built local tag;
-    # Renovate bumps the pin (customManagers in renovate.json).
-    wbc_image: str = "harbor.zkm.de/mutech/wayback-cache-proxy:2026.10.19.124@sha256:903eef741bfee0ba2b8f6efa6b610d58d31766ff5738fa4a4f5c01364e0250a7"
+    # cache, one stack per project. No default image: build it from
+    # github.com/zkmkarlsruhe/wayback-cache-proxy and pin it as <tag>@sha256 (RVMC_WBC_IMAGE);
+    # unset => the wayback cache proxy is disabled.
+    wbc_image: str = ""
     wbc_redis_image: str = "redis:7-alpine"  # per-project cache backend
     wbc_pywb_image: str = "webrecorder/pywb:latest"  # serves the project's WARC files
     wbc_port: int = 8888  # proxy + admin/landing UI port

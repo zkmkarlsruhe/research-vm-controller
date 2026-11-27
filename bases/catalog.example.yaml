@@ -1,0 +1,124 @@
+# Example base catalog. rvmc reads its catalog from RVMC_CATALOG_PATH (default: bases/catalog.yaml).
+# Copy this file to bases/catalog.yaml (or anywhere else and point RVMC_CATALOG_PATH at it), then
+# point every path at your own golden images. bases/catalog.yaml is not tracked in git.
+#
+# Paths: a relative path resolves against the folder of this catalog file; absolute paths are
+# allowed. Every entry here is a golden (kind: golden, the default). Per-artwork bases (kind: work)
+# do not go here: put one catalog file per artwork into RVMC_WORK_CATALOG_DIR, with absolute paths.
+#
+# One entry per golden family; the field reference is vmctl_core.catalog.Hardware.
+bases:
+# Windows under libvirt: guest agent over virtio-serial (needs the virtio-win vioser driver in the
+# guest) plus a QXL display.
+- id: win10
+  name: Windows 10 Base
+  path: win10-golden.qcow2
+  os: windows-10
+  agent: true
+  hw:
+    sound: ich6
+    disk_bus: ide
+    nic_model: e1000
+    video: qxl
+    memory_mb: 4096
+    vcpus: 4
+    clock: localtime
+    hyperv: true
+    usb_tablet: true
+    agent_channel: true
+    virtio_serial: true
+  notes: Windows golden with the guest agent; agent autostart and drivers are baked into the image.
+# Mac OS 9 on PowerPC (mac99) under the screamer QEMU fork; OpenBIOS, no Mac ROM needed.
+- id: mac9
+  name: Mac OS 9.2.2 Base
+  path: mac9-golden.qcow2
+  os: mac-os-9
+  agent: true
+  hw:
+    sound: onboard
+    arch: ppc
+    machine: mac99
+    emulator: /opt/qemu-screamer/bin/qemu-system-ppc
+    cpu_model: g4
+    via: cuda
+    memory_mb: 768
+    vcpus: 1
+    clock: localtime
+    boot_dev: hd
+    usb_tablet: true
+    prom_env:
+    - auto-boot?=true
+    - boot-args=-v
+    - vga-ndrv?=true
+    agent_channel: false
+    virtio_serial: false
+    memballoon: none
+  notes: The agent is reached over the guest network (TCP), not virtio-serial.
+# System 7 on a Quadra 800 (68k): qemu-system-m68k -M q800 as a process (libvirt refuses m68k).
+# The Mac ROM is a host prerequisite (VMCTL_ROM_68K or hw.rom), never part of a base; rom_checksum
+# pins the ROM the golden was built on. nvram is the golden PRAM image, cloned per instance.
+- id: q800-system7
+  name: Quadra 800 - System 7.5.3 (68k Mac)
+  path: q800-golden.qcow2
+  os: system-7.5.3
+  agent: true
+  hw:
+    sound: onboard
+    arch: m68k
+    machine: q800
+    backend: q800
+    nvram: q800-pram.qcow2
+    rom_checksum: F1ACAD13
+    emulator_image: <registry>/qemu-m68k:<tag>
+    mac_screen: 640x480x8
+    memory_mb: 128
+    vcpus: 1
+    usb_tablet: true
+    agent_channel: false
+    virtio_serial: false
+    memballoon: none
+  notes: emulator_image is the container image the golden was built and verified on; leave it empty to
+    use the host's qemu-system-m68k (VMCTL_QEMU_M68K_BIN).
+# Mac OS X on Intel (q35 + OVMF): OpenCore boots from an aux disk ahead of the macOS disk.
+- id: macos-10.6
+  name: Mac OS X 10.6 Snow Leopard
+  path: macos-10.6-golden.qcow2
+  os: macos-10.6
+  agent: true
+  hw:
+    sound: ich9
+    macos: true
+    machine: q35
+    arch: x86_64
+    cpu_model: Penryn
+    cpu_features: [sse4.1, sse4.2, ssse3]
+    cpu_vendor: Intel
+    loader: /usr/share/ovmf/OVMF.fd
+    smc: true
+    osk: <64-char Apple SMC key>
+    disk_bus: sata
+    nic_model: e1000
+    video: vmvga
+    memory_mb: 4096
+    vcpus: 2
+    clock: utc
+    usb_tablet: true
+    virtio_serial: false
+    agent_channel: false
+    memballoon: none
+    aux_disks:
+    - path: opencore.qcow2
+      bus: sata
+      boot: 1
+# Generic process backend: any emulator started from one command line on a virtual X display.
+# The golden is copied into the instance directory under its file name, so argv uses that name.
+- id: process-example
+  name: Process backend example
+  path: process-golden.img
+  os: other
+  agent: false
+  hw:
+    backend: process
+    process:
+      argv: [/usr/bin/<emulator>, process-golden.img]
+      screen: 1024x768x24

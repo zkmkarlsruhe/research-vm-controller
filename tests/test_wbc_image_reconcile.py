@@ -16,6 +16,7 @@ from rvmc.config import RvmcConfig
 from rvmc.wbc import WbcProxy
 
 OLD = "harbor.zkm.de/mutech/wayback-cache-proxy:2026.10.16.107@sha256:" + "a" * 64
+PIN = "harbor.zkm.de/mutech/wayback-cache-proxy:2026.10.19.124@sha256:" + "c" * 64
 
 
 @pytest.fixture
@@ -23,6 +24,7 @@ def wbc(monkeypatch, tmp_path):
     monkeypatch.setenv("RVMC_STATE_DIR", str(tmp_path / "state"))
     monkeypatch.setenv("RVMC_DRIVES_ROOT", str(tmp_path / "drives"))
     monkeypatch.setenv("RVMC_TRAEFIK_DYNAMIC_DIR", str(tmp_path / "dyn"))
+    monkeypatch.setenv("RVMC_WBC_IMAGE", PIN)  # no default image: tests set it explicitly
     w = WbcProxy(RvmcConfig())
     w.nets._nets = MagicMock()
     monkeypatch.setattr(w, "_spawner", lambda: MagicMock())
@@ -74,6 +76,33 @@ def test_failure_is_reported_and_the_rest_continue(wbc):
     out = {r["pid"]: r for r in wbc.reconcile_images(["bad", "good"])}
     assert out["bad"]["ok"] is False and "pull access denied" in out["bad"]["error"]
     assert out["good"]["ok"] is True and wbc.running["good"] == wbc.image
+
+
+def test_unset_image_disables_the_proxy(wbc, monkeypatch):
+    """No RVMC_WBC_IMAGE: reconcile is skipped, enabling fails with a clear error, and a
+    gateway up (VM start) reports it instead of rendering a compose without an image."""
+    wbc.image = ""
+    wbc.running["p1"] = OLD
+    assert wbc.reconcile_images(["p1"]) == []
+    with pytest.raises(RuntimeError, match="set RVMC_WBC_IMAGE"):
+        wbc.enable_archiving("p1")
+    assert wbc.is_enabled("p1") is False
+    r = wbc.up("p1")
+    assert r["ok"] is False and "github.com/zkmkarlsruhe/wayback-cache-proxy" in r["error"]
+    assert wbc.ups == [] and not wbc._compose_file("p1").exists()
+
+
+def test_unset_traefik_dir_refuses_to_write_routes(wbc, monkeypatch, tmp_path):
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+    wbc.cfg = wbc.cfg.model_copy(update={"traefik_dynamic_dir": None})
+    wbc.dyn = None
+    with pytest.raises(RuntimeError, match="RVMC_TRAEFIK_DYNAMIC_DIR"):
+        wbc.enable_archiving("p1")
+    assert wbc.up("p1")["ok"] is False
+    assert wbc.ups == [] and list(cwd.iterdir()) == []
+    assert wbc.status("p1")["route"] is False
 
 
 def test_proxy_image_reads_config_image(monkeypatch, tmp_path):

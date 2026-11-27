@@ -28,6 +28,9 @@ cd vmctl/research-vm-controller
 poetry install                      # installs vmctl-core (../vmctl-core path dep) + the controller
 ( cd web && npm ci && npm run build )   # builds the SPA into rvmc/static/ (served by the API)
 
+# base catalog: copy the example and point its paths at your golden images
+cp bases/catalog.example.yaml bases/catalog.yaml
+
 # run in single-user mode: every request is the local owner, no Authentik, no login
 RVMC_AUTH_MODE=local poetry run rvmc serve     # http://127.0.0.1:8000
 ```
@@ -36,6 +39,17 @@ Open the URL, create a project, clone a base VM, drive it in the browser. Handy 
 `RVMC_DOCKER_CMD` if your user is not in the `docker` group (default plain `docker`; root-only
 host calls such as iptables go through `RVMC_SUDO_CMD`, default `sudo -n`); `RVMC_WEBSTORE_ENABLE=false` to skip the in-guest webstore's
 iptables/sudo step.
+
+**Settings without a default.** These are per-deployment; the feature stays off until you set them:
+
+| env var | without it |
+|---|---|
+| `RVMC_CATALOG_PATH` | `bases/catalog.yaml` (copy of `bases/catalog.example.yaml`) |
+| `RVMC_TRAEFIK_DYNAMIC_DIR` | no code-server or wayback proxy (no Traefik routes are written) |
+| `RVMC_WBC_IMAGE` | wayback cache proxy disabled (build it from [wayback-cache-proxy](https://github.com/zkmkarlsruhe/wayback-cache-proxy)) |
+| `RVMC_AGENT_MODEL` (+ `RVMC_LLM_URL`) | the agent reports "AI not configured" |
+| `RVMC_CODE_AI_CHAT_MODEL`, `RVMC_CODE_AI_AUTOCOMPLETE_MODEL` | that role is left out of the code-server assistant config |
+| `RVMC_MCP_TOKEN` | the MCP endpoints are not mounted (REST stays up) |
 
 **Optional features — add a dependency, unlock a capability:**
 
@@ -46,12 +60,13 @@ iptables/sudo step.
 | Postgres + the autopsy service (`RVMC_AUTOPSY_URL`) | **artwork-autopsy** analysis handoff |
 
 For the multi-tenant **server** deployment (Traefik + Authentik forward-auth RBAC), leave
-`RVMC_AUTH_MODE` at its default (`forward`) and see [`DEPLOY.md`](DEPLOY.md).
+`RVMC_AUTH_MODE` at its default (`forward`) and see the
+[multi-tenant guide](https://docs.vmctl.org/operations/multi-tenant/).
 
 ## Docs
 
 - [`PLAN.md`](PLAN.md) — design & build plan (domain model, flows, milestones)
-- [`research/`](research/) — deep-dive notes: snapshots, noVNC, guest I/O, network monitor, web-IDE/AI/MCP
+- [docs.vmctl.org](https://docs.vmctl.org/) — user and operator documentation
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — checkout layout, dev setup, the checks CI runs
 - [`docs/iteration-report.md`](docs/iteration-report.md) — document an instance treatment against its retained reference and acceptance capture
 

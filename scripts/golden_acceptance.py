@@ -50,9 +50,7 @@ from pathlib import Path
 
 API = os.environ.get("RVMC_API", "http://127.0.0.1:8000/api/v1")
 STATE = Path(os.environ.get("RVMC_STATE_DIR", "~/vmctl/state")).expanduser()
-CATALOG = Path(
-    os.environ.get("RVMC_CATALOG_PATH", "~/vmctl/research-vm-controller/bases/catalog.yaml")
-).expanduser()
+CATALOG = Path(os.environ.get("RVMC_CATALOG_PATH", "bases/catalog.yaml")).expanduser()
 OUT = STATE / "acceptance"
 
 DESKTOP_DIFF = 0.01  # share of pixels that may differ from the baseline (clock, cursor)
@@ -253,6 +251,10 @@ def load_catalog() -> list[dict]:
         import yaml  # present on the box (PyYAML); the rvmc venv has it too
     except ImportError:  # pragma: no cover
         raise SystemExit("PyYAML missing") from None
+    if not CATALOG.is_file():
+        raise SystemExit(
+            f"catalog not found: {CATALOG} — set RVMC_CATALOG_PATH (see bases/catalog.example.yaml)"
+        )
     return [
         base
         for base in yaml.safe_load(CATALOG.read_text())["bases"]

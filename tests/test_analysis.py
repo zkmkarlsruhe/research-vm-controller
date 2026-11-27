@@ -312,21 +312,28 @@ def test_catalog_matches_read_os_aliases_and_say_when_none_fits(tmp_path, pick, 
     assert st["catalog_matches"] == matches and st.get("catalog_note") == note
 
 
-def test_shipped_catalog_maps_the_autopsy_classes():
-    """bases/catalog.yaml is the one mapping: autopsy's class picks land on the bases that run them."""
-    from pathlib import Path
-
+def test_catalog_os_aliases_map_the_autopsy_classes(tmp_path):
+    """The catalog is the one mapping: autopsy's class picks land on the bases that run them."""
     from vmctl_core.catalog import load_catalog
 
-    cat = load_catalog(Path(__file__).resolve().parent.parent / "bases" / "catalog.yaml")
+    path = tmp_path / "catalog.yaml"
+    path.write_text(
+        "bases:\n"
+        "- {id: w98, path: a.qcow2, os: windows-98, os_aliases: [windows-9x]}\n"
+        "- {id: tiger, path: b.qcow2, os: mac-os-x-tiger, os_aliases: [osx-legacy]}\n"
+        "- {id: sl, path: c.qcow2, os: macos-10.6, os_aliases: [osx-legacy]}\n"
+        "- {id: q800, path: d.qcow2, os: system-7.5.3}\n"
+        "- {id: w11, path: e.qcow2, os: windows-11, os_aliases: [modern-browser]}\n"
+    )
+    cat = load_catalog(path)
 
     def ids(pick):
         return sorted(b.id for b in cat.bases if b.runs(pick))
 
-    assert ids("windows-9x") == ["win98"]
-    assert ids("osx-legacy") == ["macos-10.6-snowleopard", "osx-tiger"]
-    assert ids("system-7.5.3") == ["q800-system753-v3"]
-    assert ids("modern-browser") == ["win11"]
+    assert ids("windows-9x") == ["w98"]
+    assert ids("osx-legacy") == ["sl", "tiger"]
+    assert ids("System 7.5.3") == ["q800"]
+    assert ids("modern-browser") == ["w11"]
     for none in ("windows-3.1", "dosbox", "linux-debian", "amiga-workbench"):
         assert ids(none) == []
 

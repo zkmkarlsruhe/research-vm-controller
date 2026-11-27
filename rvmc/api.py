@@ -3465,18 +3465,18 @@ def _ensure_mcp_mount(pid: str) -> None:
         logger.warning("runtime MCP mount for %s failed: %s", pid, e)
 
 
-#: The value shipped in config.py. A deployment that never overrides it would publish an MCP
-#: channel whose "secret" is public, so the mount refuses to come up instead: MCP is the tool
+#: The value config.py used to ship. An unset token (the default now) or this old public value
+#: would leave the MCP channel without a secret, so the mount refuses to come up instead: MCP is the tool
 #: surface that drives real VMs, and the identity a caller asserts through it is only as good as
 #: the gate in front. REST/OpenAPI stay available, so a half-configured box is still reachable
 #: and says why.
 _DEFAULT_MCP_TOKEN = "changeme-mcp-token"
 
 try:
-    if config.mcp_token == _DEFAULT_MCP_TOKEN:
+    if not config.mcp_token or config.mcp_token == _DEFAULT_MCP_TOKEN:
         raise RuntimeError(
-            "mcp_token is still the shipped default — set RVMC_MCP_TOKEN (or mcp_token in "
-            "rvmc.yaml) to a secret value; refusing to mount the MCP endpoints"
+            "mcp_token is unset or the old public default — set RVMC_MCP_TOKEN (or mcp_token "
+            "in rvmc.yaml) to a secret value; refusing to mount the MCP endpoints"
         )
     # per-project endpoints FIRST (more specific prefix), global /mcp last.
     # OWUI registers one /mcp/<pid> per project, scoped to that project's group.

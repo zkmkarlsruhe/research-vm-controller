@@ -26,7 +26,10 @@ poetry install                       # controller + vmctl-core (editable path de
 
 For running the app locally, see the **"Run it locally"** section of the [README](README.md)
 (`RVMC_AUTH_MODE=local` gives you a no-auth single-user workbench; the only hard runtime
-dependency is libvirt/qemu-KVM).
+dependency is libvirt/qemu-KVM). The base catalog is not tracked:
+`cp bases/catalog.example.yaml bases/catalog.yaml` and point its paths at your goldens. The
+README lists the settings that have no default (`RVMC_WBC_IMAGE`, `RVMC_AGENT_MODEL`,
+`RVMC_CODE_AI_*`, `RVMC_TRAEFIK_DYNAMIC_DIR`, `RVMC_MCP_TOKEN`).
 
 ## Before you open a PR
 

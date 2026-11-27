@@ -1535,7 +1535,7 @@ class ResearchController:
         orphan_routes: list[str] = []
         try:
             dyn = self.spawner.dyn
-            if dyn.exists():
+            if dyn and dyn.exists():
                 rroute = _re.compile(r"^project_(.+?)(?:_wbc)?\.yml$")
                 for f in dyn.iterdir():
                     m = rroute.match(f.name)

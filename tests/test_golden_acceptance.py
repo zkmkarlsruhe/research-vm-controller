@@ -24,6 +24,12 @@ def test_catalog_skips_work_bases(monkeypatch, tmp_path):
     assert [base["id"] for base in ga.load_catalog()] == ["legacy", "clean"]
 
 
+def test_missing_catalog_names_the_env_var(monkeypatch, tmp_path):
+    monkeypatch.setattr(ga, "CATALOG", tmp_path / "none.yaml")
+    with pytest.raises(SystemExit, match="RVMC_CATALOG_PATH"):
+        ga.load_catalog()
+
+
 @pytest.mark.parametrize("selection", [["--all"], ["--base", "clean", "--base", "preserved"]])
 def test_promote_skips_work_baselines(monkeypatch, tmp_path, selection):
     path = tmp_path / "catalog.yaml"
@@ -107,10 +113,11 @@ def test_one_failed_check_fails_the_base_and_skips_do_not() -> None:
     assert ga.verdict({"a": {"state": "pass"}, "b": {"state": "fail"}}) == "fail"
 
 
-def test_every_windows_base_in_the_catalog_has_a_sound_and_cursor_profile() -> None:
+def test_every_windows_base_in_the_example_catalog_has_a_sound_and_cursor_profile() -> None:
     import yaml
 
-    bases = yaml.safe_load((Path(__file__).parents[1] / "bases" / "catalog.yaml").read_text())
+    example = Path(__file__).parents[1] / "bases" / "catalog.example.yaml"
+    bases = yaml.safe_load(example.read_text())
     windows = {b["os"] for b in bases["bases"] if str(b.get("os", "")).startswith("windows")}
     assert windows, "catalog lists no Windows base"
     missing = {os_ for os_ in windows if not (ga.PROFILES.get(os_) or {}).get("cursor")}
