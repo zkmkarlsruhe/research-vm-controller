@@ -206,11 +206,10 @@ class _NotesRoom:
                 # peer sent its state vector — reply with the diff it lacks.
                 diff = self.doc.get_update(payload)
                 await ws.send_bytes(_msg_sync_step2(diff))
-            elif sub in (SYNC_STEP2, SYNC_UPDATE):
+            elif sub in (SYNC_STEP2, SYNC_UPDATE) and payload:
                 # peer sent an update — merge it, then relay to every OTHER peer.
-                if payload:
-                    self.doc.apply_update(payload)
-                    await self.broadcast(_msg_sync_update(payload), exclude=ws)
+                self.doc.apply_update(payload)
+                await self.broadcast(_msg_sync_update(payload), exclude=ws)
         elif msg_type == MSG_AWARENESS:
             # presence (cursors / who's-online). The server doesn't model it; just
             # relay verbatim so peers see each other. Nice-to-have, never required.

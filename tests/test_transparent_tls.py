@@ -59,7 +59,8 @@ def test_pool_rejects_non_hostnames_and_survives_a_corrupt_file(tmp_path):
     assert pool.ip_for("evil.example\r\nX: y") is None
     assert pool.ip_for("a b") is None
     assert pool.ip_for("") is None
-    assert pool.ip_for("ok.example") == "198.18.0.1"
+    assert pool.ip_for("ok.example") is None
+    assert path.read_text() == "{not json"
 
 
 def test_dns_ip_keeps_store_host_and_gateway_on_the_gateway(tmp_path):

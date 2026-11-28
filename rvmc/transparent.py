@@ -75,9 +75,7 @@ from __future__ import annotations
 
 import contextlib
 import ipaddress
-import json
 import logging
-import os
 import re
 import shlex
 import socket
@@ -89,6 +87,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
+from . import state_json
 from .webstore import _sudo_prefix
 
 logger = logging.getLogger(__name__)
@@ -125,11 +124,16 @@ class SyntheticPool:
         self.path = Path(path)
         self._lock = threading.Lock()
         self._by_name: dict[str, str] = {}
-        with contextlib.suppress(OSError, ValueError, AttributeError):
-            names = json.loads(self.path.read_text()).get("names", {})
+        try:
+            names = state_json.load(self.path, {}).get("names", {})
             self._by_name = {
                 str(k): str(v) for k, v in names.items() if ipaddress.ip_address(v) in SYNTHETIC_NET
             }
+        except (state_json.StateFileError, ValueError, TypeError, AttributeError) as exc:
+            logger.error("Synthetic DNS pool disabled (%s): %s", self.path, exc)
+            self._enabled = False
+        else:
+            self._enabled = True
         self._by_ip = {v: k for k, v in self._by_name.items()}
         base = int(SYNTHETIC_NET.network_address)
         self._next = max((int(ipaddress.ip_address(v)) - base for v in self._by_ip), default=0) + 1
@@ -138,7 +142,7 @@ class SyntheticPool:
         """The pool IP for ``name`` (allocated + persisted on first use); None for a name that
         is not a plain hostname or when the pool is exhausted."""
         n = _clean_name(name)
-        if n is None:
+        if n is None or not self._enabled:
             return None
         with self._lock:
             ip = self._by_name.get(n)
@@ -148,24 +152,15 @@ class SyntheticPool:
                 logger.warning("synthetic DNS pool exhausted; %s unanswered", n)
                 return None
             ip = str(SYNTHETIC_NET[self._next])
+            state_json.save(self.path, {"names": {**self._by_name, n: ip}})
             self._next += 1
             self._by_name[n] = ip
             self._by_ip[ip] = n
-            self._save()
             return ip
 
     def name_for(self, ip: str) -> str | None:
         with self._lock:
             return self._by_ip.get(ip)
-
-    def _save(self) -> None:
-        tmp = self.path.with_name(self.path.name + ".tmp")
-        try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            tmp.write_text(json.dumps({"names": self._by_name}, indent=1, sort_keys=True))
-            os.replace(tmp, self.path)
-        except OSError as e:  # the map still works in memory; it only would not survive a restart
-            logger.warning("synthetic DNS pool not persisted (%s): %s", self.path, e)
 
 
 class TransparentIntercept:

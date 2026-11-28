@@ -29,12 +29,12 @@ mcp = ">=2.3.0,<3"  # 2.x: FastMCP -> MCPServer, transport settings on streamabl
 python-multipart = ">=0.0.32"   # FastAPI multipart form parsing (file uploads)
 redis = ">=8.1.0"                # read per-project wbc crawl status / cache stats from the proxy's redis
 pycrdt = ">=0.14.9"              # Yjs CRDT (Rust yrs binding) for real-time collaborative per-project Notes
-pydantic-ai = "^2.71.0"
+pydantic-ai = "^2.73.0"
 
 [tool.poetry.group.dev.dependencies]
 pytest = "^9.1.1"
 httpx = "^0.28.1"
-ruff = "^0.17.1"
+ruff = "^0.17.6"
 mypy = "^2.4.0"
 
 [build-system]
@@ -52,8 +52,8 @@ target-version = "py311"
 extend-exclude = ["research", "build-proof", "docs", "web"]
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B", "SIM", "RUF", "TID"]
-ignore = ["E501"]
+select = ["E", "W", "F", "I", "UP", "B", "SIM", "RUF", "TID"]  # shared vmctl baseline, see docs.vmctl.org/contributing/engineering/
+ignore = ["E501"]  # line length is the formatter's job
 
 [tool.ruff.lint.per-file-ignores]
 # tests legitimately import pydantic_ai to exercise the agent seam (TID251).

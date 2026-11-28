@@ -24,10 +24,13 @@ this store free of controller deps so it stays trivially testable.
 from __future__ import annotations
 
 import json
+import threading
 import time
 import uuid
 from pathlib import Path
 from typing import Any
+
+from . import state_json
 
 
 def _now_iso() -> str:
@@ -48,18 +51,14 @@ class BugReportStore:
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
         self._index_path = self.root / "index.json"
+        self._index_lock = threading.Lock()
 
     # --- index -----------------------------------------------------------
     def _load_index(self) -> list[dict]:
-        if not self._index_path.exists():
-            return []
-        try:
-            return json.loads(self._index_path.read_text())
-        except Exception:
-            return []
+        return state_json.load(self._index_path, [])
 
     def _save_index(self, rows: list[dict]) -> None:
-        self._index_path.write_text(json.dumps(rows, indent=2))
+        state_json.save(self._index_path, rows)
 
     def _summary(self, report: dict) -> dict:
         """The lightweight index row for a report (what the admin list shows)."""
@@ -106,12 +105,13 @@ class BugReportStore:
             "backend": None,  # filled by attach_backend (logs + state)
             "screenshot": None,  # filename once attach_screenshot stores it
         }
-        d = self.root / rid
-        d.mkdir(parents=True, exist_ok=True)
-        self._write(report)
-        rows = self._load_index()
-        rows.insert(0, self._summary(report))  # newest first
-        self._save_index(rows)
+        with self._index_lock:
+            rows = self._load_index()
+            d = self.root / rid
+            d.mkdir(parents=True, exist_ok=True)
+            self._write(report)
+            rows.insert(0, self._summary(report))  # newest first
+            self._save_index(rows)
         return report
 
     def _write(self, report: dict) -> None:
@@ -125,18 +125,19 @@ class BugReportStore:
 
     def attach_screenshot(self, rid: str, data: bytes) -> str:
         """Store the VM screenshot PNG and record its filename on the report."""
-        d = self.root / rid
-        d.mkdir(parents=True, exist_ok=True)
-        (d / "screenshot.png").write_bytes(data)
-        report = self.get(rid)
-        report["screenshot"] = "screenshot.png"
-        self._write(report)
-        # reflect has_screenshot in the index row
-        rows = self._load_index()
-        for r in rows:
-            if r.get("id") == rid:
-                r["has_screenshot"] = True
-        self._save_index(rows)
+        with self._index_lock:
+            rows = self._load_index()
+            d = self.root / rid
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "screenshot.png").write_bytes(data)
+            report = self.get(rid)
+            report["screenshot"] = "screenshot.png"
+            self._write(report)
+            # reflect has_screenshot in the index row
+            for r in rows:
+                if r.get("id") == rid:
+                    r["has_screenshot"] = True
+            self._save_index(rows)
         return "screenshot.png"
 
     # --- read ------------------------------------------------------------

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -59,6 +60,7 @@ from vmctl_core.tools import ToolsLibrary
 
 import rvmc
 
+from . import state_json
 from .catalog import Catalog, load_catalog, work_catalog_files
 from .config import RvmcConfig
 from .guest_bridge import GUEST_EXEC_MARGIN, exec_timeout
@@ -325,19 +327,7 @@ class ResearchController:
         from .mcp_access_tokens import McpAccessTokens
 
         self.mcp_access_tokens = McpAccessTokens(self.config)
-        # tokens of projects deleted before delete_project revoked them (unreachable via the
-        # API: revoke needs the project). Best-effort; a failed write retries next start.
-        with contextlib.suppress(Exception):
-            live = {p.id for p in self.registry.list_projects()}
-            for orphan in {str(r.get("pid")) for r in self.mcp_access_tokens._rows} - live:
-                self.mcp_access_tokens.revoke_project(orphan)
-        # wbc.json entries of projects deleted before delete_project forgot them. An empty
-        # registry is never trusted as "no projects" (a failed load would wipe every config).
-        with contextlib.suppress(Exception):
-            live = {p.id for p in self.registry.list_projects()}
-            pruned = self.wbc.prune(live) if live else []
-            if pruned:
-                self._audit("auto", "wbc_config_pruned", "wbc.json", projects=pruned)
+        self._prune_orphan_state()
         # idempotent multi-subsystem project provisioner (registry + Authentik + OWUI +
         # wbc + members in ONE op) — the single source of "make this project correct".
         from .provision import ProjectProvisioner
@@ -373,6 +363,25 @@ class ResearchController:
         # instance id -> token of its live post-start wbc auto-config thread (a newer start or a
         # stop replaces/drops it, which ends the older thread)
         self._wbc_autoconfig_tokens: dict[str, object] = {}
+
+    def _prune_orphan_state(self) -> None:
+        # An empty registry is never trusted as "no projects" (a failed load would wipe every config).
+        live = {p.id for p in self.registry.list_projects()}
+        if not live:
+            return
+        # Tokens of projects deleted before delete_project revoked them are unreachable via the API.
+        # A failed cleanup write retries next start.
+        try:
+            for orphan in self.mcp_access_tokens.project_ids() - live:
+                self.mcp_access_tokens.revoke_project(orphan)
+        except (state_json.StateFileError, OSError) as exc:
+            logging.getLogger(__name__).error("Orphan token cleanup failed: %s", exc)
+        try:
+            pruned = self.wbc.prune(live)
+            if pruned:
+                self._audit("auto", "wbc_config_pruned", "wbc.json", projects=pruned)
+        except (state_json.StateFileError, OSError) as exc:
+            logging.getLogger(__name__).error("WBC config cleanup failed: %s", exc)
 
     # --- per-project workspace (code-server) -----------------------------
     def code_start(self, project_id: str) -> dict:
@@ -2662,21 +2671,6 @@ print(json.dumps({"ok":ret==0,"ret":int(ret),"width":%d,"height":%d}))
     def _fakecd_meta(self) -> Path:
         return self.iso_dir / "fakecds.json"
 
-    def _load_fakecd_meta(self) -> dict:
-        import json
-
-        if self._fakecd_meta.exists():
-            try:
-                return json.loads(self._fakecd_meta.read_text())
-            except (ValueError, OSError):
-                return {}
-        return {}
-
-    def _save_fakecd_meta(self, meta: dict) -> None:
-        import json
-
-        self._fakecd_meta.write_text(json.dumps(meta, indent=2))
-
     def build_fakecd(self, name: str, src_dir: str, label: str | None = None) -> str:
         fname = name if name.endswith(".iso") else f"{name}.iso"
         build_iso(src_dir, self.iso_dir / fname, label or name)
@@ -2704,7 +2698,7 @@ print(json.dumps({"ok":ret==0,"ret":int(ret),"width":%d,"height":%d}))
             fname = self.build_fakecd(name, str(staging), label)
         finally:
             shutil.rmtree(staging, ignore_errors=True)
-        meta = self._load_fakecd_meta()
+        meta = state_json.load(self._fakecd_meta, {})
         meta[fname] = {
             "name": fname,
             "tool_ids": list(tool_ids),
@@ -2712,7 +2706,7 @@ print(json.dumps({"ok":ret==0,"ret":int(ret),"width":%d,"height":%d}))
             "built_at": datetime.utcnow().isoformat(timespec="seconds") + "Z",
             "built_by": by,
         }
-        self._save_fakecd_meta(meta)
+        state_json.save(self._fakecd_meta, meta)
         self._audit(by, "fakecd_build", fname, tools=list(tool_ids))
         return fname
 
@@ -2721,7 +2715,7 @@ print(json.dumps({"ok":ret==0,"ret":int(ret),"width":%d,"height":%d}))
 
         Anchored on the ISO files actually present so a hand-deleted .iso disappears
         and a stale sidecar entry is hidden; sidecar-less ISOs still list (minimal)."""
-        meta = self._load_fakecd_meta()
+        meta = state_json.load(self._fakecd_meta, {})
         out: list[dict] = []
         for p in sorted(self.iso_dir.glob("*.iso")):
             m = meta.get(p.name, {})
@@ -2750,10 +2744,10 @@ print(json.dumps({"ok":ret==0,"ret":int(ret),"width":%d,"height":%d}))
         p = self.iso_dir / fname
         if not p.is_file():
             raise KeyError(f"fakeCD {fname!r} not found")
+        meta = state_json.load(self._fakecd_meta, {})
         p.unlink(missing_ok=True)
-        meta = self._load_fakecd_meta()
         meta.pop(fname, None)
-        self._save_fakecd_meta(meta)
+        state_json.save(self._fakecd_meta, meta)
         self._audit(by, "fakecd_delete", fname)
         return {"deleted": fname}
 

@@ -57,6 +57,7 @@ from pathlib import Path
 
 import yaml
 
+from . import state_json
 from .spawner import traefik_dir
 
 log = logging.getLogger(__name__)
@@ -373,16 +374,13 @@ class WbcProxy:
 
     # --- per-project config persistence ----------------------------------
     def _load_state(self) -> dict:
-        try:
-            return json.loads(self.state_file.read_text())
-        except Exception:
-            return {}
+        state = state_json.load(self.state_file, {})
+        if not isinstance(state, dict) or any(not isinstance(cfg, dict) for cfg in state.values()):
+            raise state_json.StateFileError(f"Expected project configurations in {self.state_file}")
+        return state
 
     def _save_state(self, state: dict) -> None:
-        self.state_file.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.state_file.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(state, indent=2))
-        tmp.replace(self.state_file)
+        state_json.save(self.state_file, state)
 
     # --- stack-wide auto-enable + inherited defaults ----------------------
     # Persisted in state/wbc-global.json. The static RvmcConfig values are the
@@ -390,10 +388,7 @@ class WbcProxy:
     # every project gets its OWN wbc instance enabled by default (per-project
     # WARCs/config preserved) — NOT a single shared proxy.
     def _load_global(self) -> dict:
-        try:
-            return json.loads(self.global_file.read_text())
-        except Exception:
-            return {}
+        return state_json.load(self.global_file, {})
 
     def get_global(self) -> dict:
         """The stack-wide auto-enable flag + the defaults new auto-enabled projects
@@ -454,10 +449,7 @@ class WbcProxy:
                 g["access_mode"] = access_mode
             if live_fallback is not None:
                 g["live_fallback"] = bool(live_fallback)
-            self.global_file.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.global_file.with_suffix(".json.tmp")
-            tmp.write_text(json.dumps(g, indent=2))
-            tmp.replace(self.global_file)
+            state_json.save(self.global_file, g)
         return g
 
     def auto_enable_on(self) -> bool:

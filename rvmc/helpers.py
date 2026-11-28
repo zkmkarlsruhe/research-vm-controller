@@ -21,6 +21,8 @@ import shutil
 
 from vmctl_core.drive import HelperRef
 
+from . import state_json
+
 log = logging.getLogger(__name__)
 
 _SOURCE = "tools-library"
@@ -35,7 +37,7 @@ class HelperResolver:
         """The analysis' suggested tools, each with its matching catalog candidates
         (filtered to the suggested base OS when known). Empty when no analysis yet."""
         drive = self.ctl.drive(pid)
-        sug = _load_json(drive.analysis_dir / "suggestions.json")
+        sug = state_json.load(drive.analysis_dir / "suggestions.json", {})
         base_os = str((sug.get("suggested_base_vm") or {}).get("pick") or "")
         wanted = [str(t.get("tool_id") or "") for t in sug.get("suggested_tools") or []]
         resolved = {h.id for h in drive.load().helpers} if drive.exists else set()
@@ -149,10 +151,3 @@ class HelperResolver:
             except (KeyError, FileNotFoundError) as e:
                 skipped.append({"suggested": row["suggested"], "reason": str(e)})
         return {"added": added, "skipped": skipped}
-
-
-def _load_json(p) -> dict:
-    try:
-        return json.loads(p.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}

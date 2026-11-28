@@ -18,10 +18,13 @@ controller's _McpGate accepts it); per-user RBAC is enforced controller-side reg
 
 from __future__ import annotations
 
-import json
+import logging
 import shlex
 import subprocess
+import threading
 from pathlib import Path
+
+from . import state_json
 
 # Runs INSIDE the OWUI container. %(...)s filled by register_project / unregister_project.
 #
@@ -233,20 +236,16 @@ class OwuiKeys:
         self.cfg = config
         self.docker = shlex.split(config.docker_cmd)
         self._cache_path = Path(config.state_dir) / "owui-keys.json"
-        self._cache = self._load()
-
-    def _load(self) -> dict:
+        self._cache_lock = threading.Lock()
+        self._cache: dict | None
         try:
-            return json.loads(self._cache_path.read_text())
-        except Exception:
-            return {}
-
-    def _save(self) -> None:
-        try:
-            self._cache_path.parent.mkdir(parents=True, exist_ok=True)
-            self._cache_path.write_text(json.dumps(self._cache, indent=2))
-        except Exception:
-            pass
+            cache = state_json.load(self._cache_path, {})
+            if not isinstance(cache, dict):
+                raise state_json.StateFileError(f"Expected key cache in {self._cache_path}")
+            self._cache = cache
+        except state_json.StateFileError as exc:
+            logging.getLogger(__name__).error("OWUI key cache disabled: %s", exc)
+            self._cache = None
 
     def _container(self) -> str | None:
         r = subprocess.run(
@@ -287,13 +286,16 @@ class OwuiKeys:
         user has no OWUI account yet."""
         if not username:
             return None
+        if self._cache is None:
+            return self._resolve_in_owui(username, mint=mint)
         cached = self._cache.get(username)
         if cached:
             return cached
         key = self._resolve_in_owui(username, mint=mint)
         if key:
-            self._cache[username] = key
-            self._save()
+            with self._cache_lock:
+                state_json.save(self._cache_path, {**self._cache, username: key})
+                self._cache[username] = key
         return key
 
     def key_for(self, username: str) -> str:

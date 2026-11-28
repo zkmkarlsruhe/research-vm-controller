@@ -25,11 +25,12 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-import json
 import logging
 import secrets
 import time
 from pathlib import Path
+
+from . import state_json
 
 logger = logging.getLogger(__name__)
 
@@ -60,25 +61,34 @@ class McpAccessTokens:
     def __init__(self, config) -> None:
         self.cfg = config
         self._path = Path(config.state_dir) / "mcp_access_tokens.json"
-        self._rows: list[dict] = self._load()
+        self._rows: list[dict] | None
+        try:
+            self._rows = self._load()
+        except state_json.StateFileError as exc:
+            logger.error("MCP access-token store disabled: %s", exc)
+            self._rows = None
 
     # --- persistence -------------------------------------------------------
     def _load(self) -> list[dict]:
-        try:
-            data = json.loads(self._path.read_text())
-            rows = data.get("rows", data) if isinstance(data, dict) else data
-            return rows if isinstance(rows, list) else []
-        except Exception:
-            return []
+        data = state_json.load(self._path, [])
+        rows = data.get("rows", data) if isinstance(data, dict) else data
+        if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+            raise state_json.StateFileError(f"Expected token rows in {self._path}")
+        return rows
+
+    def _available_rows(self) -> list[dict]:
+        if self._rows is None:
+            raise state_json.StateFileError(f"MCP access-token store unavailable: {self._path}")
+        return self._rows
+
+    def project_ids(self) -> set[str]:
+        return {str(row["pid"]) for row in self._available_rows() if row.get("pid")}
 
     def _save(self) -> None:
         """Persist the row set. RAISES on failure — a swallowed write turned revoke() into a
         lie: the row vanished from memory, the caller was told the token was gone, and the
         on-disk copy kept authenticating until the next restart reloaded it."""
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self._path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps({"rows": self._rows}, indent=2))
-        tmp.replace(self._path)
+        state_json.save(self._path, {"rows": self._available_rows()})
 
     # --- mint / verify / list / revoke ------------------------------------
     def mint(
@@ -101,11 +111,12 @@ class McpAccessTokens:
             "created": _now(),
             "last_used": None,
         }
-        self._rows.append(row)
+        rows = self._available_rows()
+        rows.append(row)
         try:
             self._save()
         except Exception:
-            self._rows.pop()  # never hand out a token we failed to persist
+            rows.pop()  # never hand out a token we failed to persist
             raise
         return {**self._redact(row), "token": plaintext}
 
@@ -113,7 +124,7 @@ class McpAccessTokens:
         """Constant-time, pid-bound lookup. Compares the presented hash against every
         row's stored hash for the requested pid (constant-time per row) and returns the
         matching row, or None."""
-        if not is_minted_token(token) or not pid:
+        if not is_minted_token(token) or not pid or self._rows is None:
             return None
         presented = _sha256(token)
         match: dict | None = None
@@ -175,20 +186,21 @@ class McpAccessTokens:
         only that user's rows (members manage their own; admins pass None to see all)."""
         return [
             self._redact(r)
-            for r in self._rows
+            for r in self._available_rows()
             if r.get("pid") == pid and (username is None or r.get("username") == username)
         ]
 
     def revoke(self, pid: str, tid: str) -> dict | None:
         """Delete the row ``tid`` (scoped to ``pid``). Returns the redacted row, or None
         if not found. Effect is immediate — the next ``verify`` fails."""
-        for i, r in enumerate(self._rows):
+        rows = self._available_rows()
+        for i, r in enumerate(rows):
             if r.get("id") == tid and r.get("pid") == pid:
-                row = self._rows.pop(i)
+                row = rows.pop(i)
                 try:
                     self._save()
                 except Exception:
-                    self._rows.insert(i, row)  # keep memory and disk in agreement
+                    rows.insert(i, row)  # keep memory and disk in agreement
                     raise
                 return self._redact(row)
         return None
@@ -197,13 +209,14 @@ class McpAccessTokens:
         """Delete every row bound to ``pid`` (project delete). Returns the count. A pid
         can be re-created, so a leftover row would silently authenticate on the new
         project; raises on a failed write like ``revoke``."""
-        keep = [r for r in self._rows if r.get("pid") != pid]
-        n = len(self._rows) - len(keep)
+        rows = self._available_rows()
+        keep = [r for r in rows if r.get("pid") != pid]
+        n = len(rows) - len(keep)
         if n:
-            old, self._rows = self._rows, keep
+            self._rows = keep
             try:
                 self._save()
             except Exception:
-                self._rows = old
+                self._rows = rows
                 raise
         return n

@@ -26,7 +26,6 @@ logging, the libvirt ``insert_cd``/``eject_cd`` calls and the agent round-trip.
 from __future__ import annotations
 
 import hashlib
-import json
 import re
 import threading
 from dataclasses import asdict, dataclass
@@ -35,6 +34,7 @@ from pathlib import Path
 
 from vmctl_core.media import build_iso
 
+from . import state_json
 from .uploads import sanitize_filename
 
 # An ISO9660 volume label is at most 32 chars; we prefix per project so the guest
@@ -111,16 +111,10 @@ class DataLinkStore:
 
     # --- meta -------------------------------------------------------------
     def _load_meta(self, pid: str) -> dict:
-        p = self._meta_path(pid)
-        if not p.exists():
-            return {}
-        try:
-            return json.loads(p.read_text())
-        except (ValueError, OSError):
-            return {}
+        return state_json.load(self._meta_path(pid), {})
 
     def _save_meta(self, pid: str, meta: dict) -> None:
-        self._meta_path(pid).write_text(json.dumps(meta, indent=2))
+        state_json.save(self._meta_path(pid), meta)
 
     # --- content hash -----------------------------------------------------
     def folder_hash(self, pid: str, extra: dict | None = None) -> str:
@@ -187,9 +181,9 @@ class DataLinkStore:
     # --- mutations --------------------------------------------------------
     def add(self, pid: str, filename: str, data: bytes, source: str = "host") -> dict:
         name = safe_name(filename)
-        self._file_path(pid, name).write_bytes(data)
         with self._lock(pid):
             meta = self._load_meta(pid)
+            self._file_path(pid, name).write_bytes(data)
             meta.setdefault("sources", {})[name] = source
             self._save_meta(pid, meta)
         st = self._file_path(pid, name).stat()
@@ -221,24 +215,24 @@ class DataLinkStore:
         dest = self._file_path(pid, name)
         h = hashlib.sha256()
         size = 0
-        try:
-            with dest.open("wb") as out:
-                while True:
-                    data = fileobj.read(chunk)
-                    if not data:
-                        break
-                    if isinstance(data, str):  # text-mode file-like -> bytes
-                        data = data.encode("utf-8")
-                    size += len(data)
-                    if max_bytes is not None and size > max_bytes:
-                        raise ValueError(f"file exceeds the max size ({max_bytes} bytes)")
-                    h.update(data)
-                    out.write(data)
-        except Exception:
-            dest.unlink(missing_ok=True)  # never leave a partial blob (cap or I/O error)
-            raise
         with self._lock(pid):
             meta = self._load_meta(pid)
+            try:
+                with dest.open("wb") as out:
+                    while True:
+                        data = fileobj.read(chunk)
+                        if not data:
+                            break
+                        if isinstance(data, str):  # text-mode file-like -> bytes
+                            data = data.encode("utf-8")
+                        size += len(data)
+                        if max_bytes is not None and size > max_bytes:
+                            raise ValueError(f"file exceeds the max size ({max_bytes} bytes)")
+                        h.update(data)
+                        out.write(data)
+            except Exception:
+                dest.unlink(missing_ok=True)  # never leave a partial blob (cap or I/O error)
+                raise
             meta.setdefault("sources", {})[name] = source
             self._save_meta(pid, meta)
         st = dest.stat()
@@ -263,9 +257,9 @@ class DataLinkStore:
         p = self._file_path(pid, name)
         if not p.is_file():
             raise KeyError(f"data-link file {name!r} not found in project {pid!r}")
-        p.unlink()
         with self._lock(pid):
             meta = self._load_meta(pid)
+            p.unlink()
             meta.get("sources", {}).pop(name, None)
             self._save_meta(pid, meta)
         return {"name": name}

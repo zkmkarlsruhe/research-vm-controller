@@ -1,0 +1,30 @@
+{
+  "exclude": [],
+  "baseline": {
+    "research/65-serial-fallback/guest/boot_serve_with_serial.py::serve": 101,
+    "rvmc/api.py": 3515,
+    "rvmc/api.py::lifespan": 175,
+    "rvmc/capabilities.py": 1457,
+    "rvmc/controller.py": 6287,
+    "rvmc/controller.py::ResearchController": 5556,
+    "rvmc/controller.py::ResearchController.__init__": 161,
+    "rvmc/controller.py::ResearchController._apply_hw_to_xml": 107,
+    "rvmc/controller.py::ResearchController.delete_project": 140,
+    "rvmc/controller.py::ResearchController.docker_cleanup": 229,
+    "rvmc/controller.py::ResearchController.revival_plan": 103,
+    "rvmc/mcp_tools.py": 1086,
+    "rvmc/mcp_tools.py::build_mcp": 1012,
+    "rvmc/promote.py::PromotionExporter.promote": 262,
+    "rvmc/spawner.py::Spawner._render_ai_files": 105,
+    "rvmc/transparent.py": 1017,
+    "rvmc/wbc.py": 1405,
+    "rvmc/wbc.py::WbcProxy": 1055,
+    "rvmc/webstore.py": 805,
+    "rvmc/webstore.py::_make_handler": 139,
+    "scripts/ingest_sourced_tools.py::main": 127,
+    "scripts/iteration_report.py::compare": 114,
+    "scripts/iteration_report.py::report_md": 114,
+    "web/src/modules/network/CaptureMonitor.tsx": 924,
+    "web/src/modules/tools/ToolsPage.tsx": 1523
+  }
+}

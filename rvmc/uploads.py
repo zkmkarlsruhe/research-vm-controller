@@ -12,7 +12,6 @@ push-into-a-running-guest step; this module is pure storage + metadata.
 from __future__ import annotations
 
 import hashlib
-import json
 import re
 import threading
 import uuid
@@ -20,6 +19,8 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
+
+from . import state_json
 
 _SAFE = re.compile(r"[^A-Za-z0-9._-]+")
 
@@ -76,16 +77,10 @@ class UploadStore:
 
     # --- index ------------------------------------------------------------
     def _load(self, pid: str) -> list[dict]:
-        p = self._index_path(pid)
-        if not p.exists():
-            return []
-        try:
-            return json.loads(p.read_text())
-        except (ValueError, OSError):
-            return []
+        return state_json.load(self._index_path(pid), [])
 
     def _save(self, pid: str, items: list[dict]) -> None:
-        self._index_path(pid).write_text(json.dumps(items, indent=2))
+        state_json.save(self._index_path(pid), items)
 
     def list(self, pid: str) -> list[dict]:
         return self._load(pid)

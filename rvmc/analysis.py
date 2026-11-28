@@ -24,11 +24,12 @@ lifecycle survives without either service.
 from __future__ import annotations
 
 import contextlib
-import json
 import logging
 from pathlib import Path
 
 import httpx
+
+from . import state_json
 
 log = logging.getLogger(__name__)
 
@@ -250,12 +251,12 @@ class AnalysisService:
 
 def _load_json(p: Path) -> dict:
     try:
-        return json.loads(p.read_text(encoding="utf-8"))
-    except PermissionError as e:
+        return state_json.load(p, {})
+    except state_json.StateFileError as e:
+        if not isinstance(e.__cause__, PermissionError):
+            raise
         # a root-owned 0600 deliverable (pre-Jul-25 autopsy runs) must fail loud —
         # an empty {} here renders a "report ready" page with every card blank
         raise KeyError(
             f"analysis file unreadable ({p.name}) — fix drive permissions (chown to the rvmc user)"
         ) from e
-    except (OSError, ValueError):
-        return {}

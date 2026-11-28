@@ -16,12 +16,14 @@ source-IP scan the shared virbr0 forced.
 
 from __future__ import annotations
 
-import json
 import threading
+from functools import cached_property
 from pathlib import Path
 
 from vmctl_core.backends.base import BackendError
 from vmctl_core.project_net import MAX_INDEX, LibvirtNetworks, ProjectNet
+
+from . import state_json
 
 
 class _IndexRegistry:
@@ -31,24 +33,17 @@ class _IndexRegistry:
     def __init__(self, path: Path) -> None:
         self._path = path
         self._lock = threading.Lock()
-        self._map: dict[str, int] = self._load()
 
-    def _load(self) -> dict[str, int]:
+    @cached_property
+    def _map(self) -> dict[str, int]:
+        data = state_json.load(self._path, {})
+        rows = data.get("map", data) if isinstance(data, dict) else data
+        if not isinstance(rows, dict):
+            raise state_json.StateFileError(f"Expected network index map in {self._path}")
         try:
-            data = json.loads(self._path.read_text())
-            rows = data.get("map", data) if isinstance(data, dict) else {}
-            return {str(k): int(v) for k, v in rows.items()} if isinstance(rows, dict) else {}
-        except Exception:
-            return {}
-
-    def _save(self) -> None:
-        try:
-            self._path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self._path.with_suffix(".json.tmp")
-            tmp.write_text(json.dumps({"map": self._map}, indent=2))
-            tmp.replace(self._path)
-        except Exception:
-            pass
+            return {str(k): int(v) for k, v in rows.items()}
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise state_json.StateFileError(f"Invalid network index in {self._path}") from exc
 
     def get(self, pid: str) -> int | None:
         with self._lock:
@@ -64,17 +59,20 @@ class _IndexRegistry:
             used = set(self._map.values())
             for idx in range(MAX_INDEX + 1):
                 if idx not in used:
+                    state_json.save(self._path, {"map": {**self._map, pid: idx}})
                     self._map[pid] = idx
-                    self._save()
                     return idx
             raise RuntimeError(f"project-net index space exhausted (>{MAX_INDEX} live projects)")
 
     def release(self, pid: str) -> int | None:
         pid = str(pid)
         with self._lock:
-            idx = self._map.pop(pid, None)
+            idx = self._map.get(pid)
             if idx is not None:
-                self._save()
+                remaining = self._map.copy()
+                del remaining[pid]
+                state_json.save(self._path, {"map": remaining})
+                self._map = remaining
             return idx
 
     def items(self) -> dict[str, int]:
